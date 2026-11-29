@@ -408,9 +408,9 @@ function Get-LaunchOptionExePath {
 }
 
 function Get-LaunchOptions {
-    param([string]$LocalConfigPath)
+    param([string]$LocalConfigPath, [string]$Text)
 
-    $text = [System.IO.File]::ReadAllText($LocalConfigPath)
+    if (-not $PSBoundParameters.ContainsKey('Text')) { $Text = [IO.File]::ReadAllText($LocalConfigPath) }
     $apps = Find-VdfBlock -Text $text -Path @('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps')
     if (-not $apps) { return $null }
 
@@ -495,21 +495,29 @@ function Remove-OldBackup {
 }
 
 function Save-LocalConfig {
-    param([string]$Path, [string]$Text, [string]$AccountId)
+    param([string]$Path, [string]$Text, [ValidatePattern('^[0-9]+$')][string]$AccountId,
+          [Parameter(Mandatory)][string]$ExpectedText)
 
-    if (-not (Test-Path $script:StateDir)) { New-Item -ItemType Directory -Path $script:StateDir -Force | Out-Null }
-
+    [void][IO.Directory]::CreateDirectory($script:StateDir)
+    $id = [guid]::NewGuid().ToString('N')
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $tag   = $AccountId
-    if (-not $tag) { $tag = 'unknown' }
-    $backup = Join-Path $script:StateDir ('localconfig-{0}-{1}.vdf.bak' -f $tag, $stamp)
-
-    Copy-Item -Path $Path -Destination $backup -Force
-    # Copy-Item 은 원본의 수정 시각까지 복사한다. 그대로 두면 백업을 만든 순서와
-    # 파일 시각이 어긋나서 오래된 것부터 지우는 정리가 엉뚱하게 동작한다.
-    (Get-Item -LiteralPath $backup).LastWriteTime = Get-Date
-
-    [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false)))
+    $backup = Join-Path $script:StateDir ("localconfig-$AccountId-$stamp-$id.vdf.bak")
+    $temp = Join-Path ([IO.Path]::GetDirectoryName($Path)) ("localconfig-$id.tmp")
+    # 교체 전까지 쓰기 핸들을 차단하고, 사용자가 확인한 내용과 현재 파일을 비교한다.
+    $guard = [IO.File]::Open($Path, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+    try {
+        if (-not [string]::Equals([IO.File]::ReadAllText($Path), $ExpectedText, 'Ordinal')) {
+            throw '확인 후 Steam 설정이 변경되었습니다. 다시 시도해 주세요.'
+        }
+        [IO.File]::Copy($Path, $backup, $false)
+        [IO.File]::SetLastWriteTime($backup, [DateTime]::Now)
+        [IO.File]::WriteAllText($temp, $Text, (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::Replace($temp, $Path, [System.Management.Automation.Language.NullString]::Value)
+    }
+    finally {
+        $guard.Dispose()
+        [IO.File]::Delete($temp)
+    }
 
     $removed = Remove-OldBackup -Dir $script:StateDir -Keep $script:BackupKeep
     return [pscustomobject]@{ Path = $backup; Removed = $removed }
@@ -1158,8 +1166,8 @@ function Invoke-SelfTest {
         [System.IO.File]::WriteAllText($srcVdf, '옛 내용', (New-Object System.Text.UTF8Encoding($false)))
         (Get-Item -LiteralPath $srcVdf).LastWriteTime = (Get-Date).AddDays(-10)
 
-        $saved = Save-LocalConfig -Path $srcVdf -Text '새 내용' -AccountId '12345678'
-        Assert-Equal $true ((Split-Path $saved.Path -Leaf) -match '^localconfig-12345678-\d{8}-\d{6}\.vdf\.bak$') `
+        $saved = Save-LocalConfig -Path $srcVdf -Text '새 내용' -ExpectedText '옛 내용' -AccountId '12345678'
+        Assert-Equal $true ((Split-Path $saved.Path -Leaf) -match '^localconfig-12345678-\d{8}-\d{6}-[0-9a-f]{32}\.vdf\.bak$') `
             '백업 이름에 계정과 날짜·시각'
         Assert-Equal '옛 내용' ([System.IO.File]::ReadAllText($saved.Path)) '백업에는 바뀌기 전 내용'
         Assert-Equal '새 내용' ([System.IO.File]::ReadAllText($srcVdf)) '원본에는 새 내용'
@@ -1170,6 +1178,12 @@ function Invoke-SelfTest {
         Assert-Equal $false (($head[0] -eq 0xEF) -and ($head[1] -eq 0xBB) -and ($head[2] -eq 0xBF)) `
             '기록한 파일에 BOM 을 붙이지 않음'
         Assert-Equal 0 $saved.Removed '백업이 적으면 지우지 않음'
+        $conflict = $false
+        try { Save-LocalConfig $srcVdf '다른 내용' '12345678' '옛 내용' } catch { $conflict = $true }
+        Assert-Equal $true $conflict '이전 내용이 달라지면 저장 중단'
+        Assert-Equal '새 내용' ([IO.File]::ReadAllText($srcVdf)) '충돌 시 원본 보존'
+        $next = Save-LocalConfig $srcVdf '다음 내용' '12345678' '새 내용'
+        Assert-Equal $false ($saved.Path -eq $next.Path) '연속 저장 시 백업 분리'
         Remove-Item $srcVdf -Force -ErrorAction SilentlyContinue
 
         Save-Settings ([pscustomobject]@{ GameDir = 'D:\내 게임\Destiny 2' })
@@ -2011,7 +2025,7 @@ function Show-MainWindow {
             Show-Note '게임 폴더를 먼저 확인해 주세요.'
             return
         }
-        Start-Process explorer.exe $script:GameDir
+        Start-Process (Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe') -ArgumentList ('"{0}"' -f $script:GameDir)
         & $writeLog '게임 폴더를 열었습니다. 받은 steamfix.exe 를 이 폴더에 넣어 주세요.'
     })
 
@@ -2019,7 +2033,7 @@ function Show-MainWindow {
         if (-not (Test-Path $script:StateDir)) { New-Item -ItemType Directory -Path $script:StateDir -Force | Out-Null }
         $count = @(Get-ChildItem -Path $script:StateDir -Filter 'localconfig-*.vdf.bak' -File -ErrorAction SilentlyContinue).Count
         & $writeLog ('백업 폴더: {0} (현재 {1}개)' -f $script:StateDir, $count)
-        Start-Process explorer.exe $script:StateDir
+        Start-Process (Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe') -ArgumentList ('"{0}"' -f $script:StateDir)
     }
 
     $btnBackupDir.Add_Click({ & $openBackupDir })
@@ -2059,7 +2073,8 @@ function Show-MainWindow {
         if (-not (& $ensureSteamClosed)) { return }
 
         try {
-            $existing = Get-LaunchOptions -LocalConfigPath $acc.LocalConfig
+            $text = [IO.File]::ReadAllText($acc.LocalConfig)
+            $existing = Get-LaunchOptions -Text $text
             if ($null -eq $existing) { throw 'localconfig.vdf 구조를 읽지 못했습니다.' }
 
             $newValue = Merge-LaunchOptions -Existing $existing -SteamFixPart $txtLaunch.Text
@@ -2069,9 +2084,8 @@ function Show-MainWindow {
                 if (-not (Confirm-Action -Text $ask -Title '기존 실행 옵션 확인')) { & $writeLog '취소했습니다.'; return }
             }
 
-            $text    = [System.IO.File]::ReadAllText($acc.LocalConfig)
             $updated = Set-LaunchOptionsText -Text $text -NewValue $newValue
-            $saved   = Save-LocalConfig -Path $acc.LocalConfig -Text $updated -AccountId $acc.AccountId
+            $saved   = Save-LocalConfig -Path $acc.LocalConfig -Text $updated -ExpectedText $text -AccountId $acc.AccountId
 
             & $writeLog ('설정 완료: {0}' -f $newValue)
             & $writeLog ('백업 저장: {0}' -f $saved.Path)
@@ -2136,7 +2150,8 @@ function Show-MainWindow {
         try {
             # Steam 은 종료하면서 localconfig.vdf 를 다시 쓴다. 위에서 읽어둔 값은
             # 이미 낡았을 수 있으므로, 실제로 고치기 직전에 다시 읽는다.
-            $existing = Get-LaunchOptions -LocalConfigPath $acc.LocalConfig
+            $text = [IO.File]::ReadAllText($acc.LocalConfig)
+            $existing = Get-LaunchOptions -Text $text
             $recovery = @(Get-RecoveryFiles -GameDir $script:GameDir -Options $existing)
             if ($recovery.Count -gt 0) {
                 Show-Note ("권한 복구 파일이 남아 있어 설정 제거를 멈췄습니다.`n`n" +
@@ -2151,9 +2166,8 @@ function Show-MainWindow {
                 return
             }
 
-            $text    = [System.IO.File]::ReadAllText($acc.LocalConfig)
             $updated = Set-LaunchOptionsText -Text $text -NewValue $newValue
-            $saved   = Save-LocalConfig -Path $acc.LocalConfig -Text $updated -AccountId $acc.AccountId
+            $saved   = Save-LocalConfig -Path $acc.LocalConfig -Text $updated -ExpectedText $text -AccountId $acc.AccountId
 
             & $writeLog ('되돌리기 완료. 남은 실행 옵션: <{0}>' -f $newValue)
             & $writeLog ('백업 저장: {0}' -f $saved.Path)

@@ -6,11 +6,15 @@ Destiny 2 의 전투 중 프레임 끊김을 줄여 주는 도구 **[D2SteamFix]
 이 도우미가 그 부분을 대신합니다. 게임 폴더를 찾아서, 실행 옵션 문자열을 만들고, 계정별 설정
 파일(`localconfig.vdf`)에 대신 적어 줍니다. 되돌리기도 한 번에 됩니다.
 
-Windows 전용이고, 설치 과정은 없습니다. 압축을 풀고 실행하면 끝입니다.
+Windows 전용이고, 설치 과정은 없습니다. EXE 한 파일을 내려받아 바로 실행할 수 있습니다.
 
 ---
 
 ## 받아서 실행하기
+
+[최신 릴리스에서 D2SteamFixHelper.exe 받기](https://github.com/SDS9386/D2FiX-helper/releases/latest/download/D2SteamFixHelper.exe) · 내려받은 파일을 두 번 누르면 도우미 창이 열립니다. 내장 사용법은 `D2SteamFixHelper.exe -Guide`로 열 수 있습니다.
+
+### ZIP으로 실행하기
 
 **1. [`D2SteamFix 설치도우미.zip`](D2SteamFix%20설치도우미.zip) 을 내려받습니다.**
 링크를 누르면 파일 페이지가 열리고, 거기서 내려받기 버튼을 누르면 됩니다.

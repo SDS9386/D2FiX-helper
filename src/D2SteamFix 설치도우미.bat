@@ -17,9 +17,9 @@ rem -WindowStyle Hidden. Launched plainly, that terminal window sits behind the
 rem GUI for the whole session. Routing through conhost.exe gives a classic
 rem console window instead, which the script hides for itself on startup.
 if exist "%SystemRoot%\System32\conhost.exe" (
-    start "" "%SystemRoot%\System32\conhost.exe" powershell.exe %PSARGS% "%SCRIPT%"
+    start "" "%SystemRoot%\System32\conhost.exe" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" %PSARGS% "%SCRIPT%"
 ) else (
-    start "" powershell.exe %PSARGS% "%SCRIPT%"
+    start "" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" %PSARGS% "%SCRIPT%"
 )
 
 endlocal
