@@ -322,7 +322,8 @@ function Test-FolderWritable {
 }
 
 function Get-SteamAccounts {
-    param([string]$SteamPath)
+    param([string]$SteamPath, [ref]$LoginReadFailed)
+    if ($LoginReadFailed) { $LoginReadFailed.Value = $false }
 
     $accounts = @()
     $userdata = Join-Path $SteamPath 'userdata'
@@ -333,8 +334,13 @@ function Get-SteamAccounts {
 
     $loginUsers = Join-Path $SteamPath 'config\loginusers.vdf'
     if (Test-Path -LiteralPath $loginUsers -PathType Leaf) {
-        $text  = [System.IO.File]::ReadAllText($loginUsers)
-        $users = Find-VdfBlock -Text $text -Path @('users')
+        $users = $null
+        try {
+            $text = [IO.File]::ReadAllText($loginUsers)
+            $users = Find-VdfBlock -Text $text -Path @('users')
+        } catch {
+            if ($LoginReadFailed) { $LoginReadFailed.Value = $true }
+        }
         if ($users) {
             foreach ($entry in (Get-VdfEntries -Text $text -Start $users.ContentStart -End $users.ContentEnd)) {
                 if ($entry.Kind -ne 'block') { continue }
@@ -362,7 +368,7 @@ function Get-SteamAccounts {
     }
 
     foreach ($dir in (Get-ChildItem -LiteralPath $userdata -Directory -ErrorAction SilentlyContinue)) {
-        if ($dir.Name -eq '0' -or $dir.Name -eq 'ac') { continue }
+        if ($dir.Name -eq '0' -or $dir.Name -notmatch '^[0-9]+$') { continue }
         $localConfig = Join-Path $dir.FullName 'config\localconfig.vdf'
         if (-not (Test-Path -LiteralPath $localConfig -PathType Leaf)) { continue }
 
@@ -469,7 +475,7 @@ function Read-LocalConfig {
     }
     $value = $encoding.GetString($bytes, $offset, $bytes.Length - $offset)
     if ($value.Contains([char]0)) { throw '지원하지 않는 VDF 인코딩 또는 NUL 문자입니다.' }
-    return [pscustomobject]@{ Text = $value; Encoding = $encoding }
+    return [pscustomobject]@{ Text = $value; Encoding = $encoding; Bytes = $bytes }
 }
 
 function Set-LaunchOptionsText {
@@ -557,32 +563,52 @@ function Remove-OldBackup {
 
 function Save-LocalConfig {
     param([string]$Path, [string]$Text, [ValidatePattern('^[0-9]+$')][string]$AccountId,
-          [Parameter(Mandatory)][string]$ExpectedText)
+          [Parameter(Mandatory)][string]$ExpectedText, [byte[]]$ExpectedBytes)
 
-    [void][IO.Directory]::CreateDirectory($script:StateDir)
     $id = [guid]::NewGuid().ToString('N')
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $backup = Join-Path $script:StateDir ("localconfig-$AccountId-$stamp-$id.vdf.bak")
     $temp = Join-Path ([IO.Path]::GetDirectoryName($Path)) ("localconfig-$id.tmp")
-    # 교체 전까지 쓰기 핸들을 차단하고, 사용자가 확인한 내용과 현재 파일을 비교한다.
+    # 교체와 동시에 그 순간의 원본을 같은 볼륨에 보관한다.
+    $displaced = Join-Path ([IO.Path]::GetDirectoryName($Path)) ("localconfig-$AccountId-$id.recovery")
+    $pending = "$backup.pending"
     $guard = [IO.File]::Open($Path, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
     try {
         $original = Read-LocalConfig $Path
-        if (-not [string]::Equals($original.Text, $ExpectedText, 'Ordinal')) {
+        $bytesEqual = [Collections.StructuralComparisons]::StructuralEqualityComparer
+        if (-not [string]::Equals($original.Text, $ExpectedText, 'Ordinal') -or
+            ($null -ne $ExpectedBytes -and -not $bytesEqual.Equals($original.Bytes, $ExpectedBytes))) {
             throw '확인 후 Steam 설정이 변경되었습니다. 다시 시도해 주세요.'
         }
-        [IO.File]::Copy($Path, $backup, $false)
-        [IO.File]::SetLastWriteTime($backup, [DateTime]::Now)
+        if ([string]::Equals($original.Text, $Text, 'Ordinal')) {
+            return [pscustomobject]@{ Changed = $false; Path = $null; Removed = 0 }
+        }
+
+        # 보관 폴더 쓰기가 실패하면 원본을 교체하기 전에 중단한다.
+        [void][IO.Directory]::CreateDirectory($script:StateDir)
+        [IO.File]::WriteAllBytes($pending, $original.Bytes)
         [IO.File]::WriteAllText($temp, $Text, $original.Encoding)
-        [IO.File]::Replace($temp, $Path, [System.Management.Automation.Language.NullString]::Value)
+        try {
+            [IO.File]::Replace($temp, $Path, $displaced)
+            if (-not $bytesEqual.Equals($original.Bytes, [IO.File]::ReadAllBytes($displaced))) {
+                throw '저장 순간에 다른 편집기의 변경과 충돌했습니다.'
+            }
+            [IO.File]::Move($pending, $backup)
+            [IO.File]::Delete($displaced)
+        } catch {
+            if ([IO.File]::Exists($displaced)) {
+                throw ("{0}{1}교체 직전 파일을 보존했습니다: {2}{1}현재 설정과 이 파일을 비교해 필요한 변경을 복구하세요. 자동 복원은 수행하지 않았습니다." -f $_.Exception.Message, [Environment]::NewLine, $displaced)
+            }
+            throw
+        }
     }
     finally {
         $guard.Dispose()
-        [IO.File]::Delete($temp)
+        Remove-Item -LiteralPath $temp, $pending -Force -ErrorAction SilentlyContinue
     }
 
     $removed = Remove-OldBackup -Dir $script:StateDir -Keep $script:BackupKeep
-    return [pscustomobject]@{ Path = $backup; Removed = $removed }
+    return [pscustomobject]@{ Changed = $true; Path = $backup; Removed = $removed }
 }
 
 # 브라우저가 오류 페이지를 steamfix.exe 라는 이름으로 저장해 버리는 경우가 있다.
@@ -1224,6 +1250,14 @@ function Invoke-SelfTest {
         'loginusers 에 없으면 계정 번호로 표시'
     Assert-Equal 0 (@(Get-SteamAccounts -SteamPath (Join-Path $accRoot 'userdata\33333333')).Count) `
         'userdata 가 없는 경로는 빈 목록'
+    $metaLock = [IO.File]::Open((Join-Path $accRoot 'config\loginusers.vdf'), 'Open', 'Read', 'None')
+    try {
+        $namesUnavailable = $false
+        $unnamed = @(Get-SteamAccounts $accRoot -LoginReadFailed ([ref]$namesUnavailable))
+        Assert-Equal $true $namesUnavailable '계정 메타데이터 잠금 보고'
+        Assert-Equal 3 $unnamed.Count '계정 메타데이터 잠금 시 계정 목록 유지'
+        Assert-Equal ('계정 ' + $unnamed[0].AccountId) $unnamed[0].Label '계정 이름 대신 숫자 ID 표시'
+    } finally { $metaLock.Dispose() }
     Remove-Item -LiteralPath $accRoot -Recurse -Force -ErrorAction SilentlyContinue
 
     Write-Host "`n== 경로 표기 복원 ==" -ForegroundColor Cyan
@@ -1268,6 +1302,46 @@ function Invoke-SelfTest {
         Assert-Equal '새 내용' ([IO.File]::ReadAllText($srcVdf)) '충돌 시 원본 보존'
         $next = Save-LocalConfig $srcVdf '다음 내용' '12345678' '새 내용'
         Assert-Equal $false ($saved.Path -eq $next.Path) '연속 저장 시 백업 분리'
+        $normalBackups = @(Get-ChildItem -LiteralPath $stateRoot -Filter '*.bak').Count
+        $noChangeStamp = [IO.File]::GetLastWriteTimeUtc($srcVdf)
+        foreach ($attempt in 1..20) { $unchanged = Save-LocalConfig $srcVdf '다음 내용' '12345678' '다음 내용' }
+        Assert-Equal $false $unchanged.Changed '동일 내용 20회 재저장 생략'
+        Assert-Equal $noChangeStamp.Ticks ([IO.File]::GetLastWriteTimeUtc($srcVdf).Ticks) '동일 내용 재적용 시 수정 시각 보존'
+        Assert-Equal $normalBackups @(Get-ChildItem -LiteralPath $stateRoot -Filter '*.bak').Count '동일 내용 재적용 시 기존 백업 보존'
+
+        $locked = [IO.File]::Open($srcVdf, 'Open', 'Read', 'Read')
+        try {
+            $failed = 0
+            foreach ($attempt in 1..22) {
+                try { Save-LocalConfig $srcVdf '변경 시도' '12345678' '다음 내용' } catch { $failed++ }
+            }
+        } finally { $locked.Dispose() }
+        Assert-Equal 22 $failed '교체 잠금 시 모든 저장 실패'
+        Assert-Equal $normalBackups @(Get-ChildItem -LiteralPath $stateRoot -Filter '*.bak').Count '저장 실패로 백업 수가 늘어나지 않음'
+        Assert-Equal '옛 내용' ([IO.File]::ReadAllText($saved.Path)) '반복 실패 시 정상 백업 보호'
+
+        $otherPath = Join-Path $stateRoot 'editor.vdf'
+        [IO.File]::WriteAllText($otherPath, '동시 편집', [Text.Encoding]::Unicode)
+        $otherHash = (Get-FileHash -LiteralPath $otherPath).Hash
+        # 검사용 스냅샷을 읽은 직후 두 번째 편집기가 경로를 교체하도록 순서를 고정한다.
+        $realReader = (Get-Command Read-LocalConfig).ScriptBlock
+        $message = & {
+            function Read-LocalConfig {
+                param([string]$Path)
+                $snapshot = & $realReader $Path
+                [IO.File]::Replace($otherPath, $Path, [System.Management.Automation.Language.NullString]::Value)
+                return $snapshot
+            }
+            try { Save-LocalConfig $srcVdf '도우미 내용' '12345678' '다음 내용' } catch { $_.Exception.Message }
+        }
+        $recovery = @(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($srcVdf)) -Filter 'localconfig-12345678-*.recovery' |
+            Where-Object { $message -like '*충돌*' -and $message.Contains($_.FullName) })
+        Assert-Equal 1 $recovery.Count '동시 교체 감지 및 실제 복구 경로 안내'
+        if ($recovery.Count -eq 1) {
+            Assert-Equal $otherHash (Get-FileHash -LiteralPath $recovery[0].FullName).Hash '다른 편집기 바이트와 BOM 보존'
+            [IO.File]::Delete($recovery[0].FullName)
+        }
+        Assert-Equal '도우미 내용' ([IO.File]::ReadAllText($srcVdf)) '충돌 후 자동 재교체 없음'
         Remove-Item $srcVdf -Force -ErrorAction SilentlyContinue
 
         Save-Settings ([pscustomobject]@{ GameDir = 'D:\내 게임\Destiny 2' })
@@ -1738,6 +1812,7 @@ function Show-DiagnosticWindow {
 }
 
 function Show-MainWindow {
+    $script:SelectedAccountId = $null
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
     [System.Windows.Forms.Application]::EnableVisualStyles()
@@ -1910,6 +1985,10 @@ function Show-MainWindow {
     $refreshCurrent = {
         $acc = & $getSelectedAccount
         if (-not $acc) {
+            if ($script:Accounts.Count -gt 0) {
+                & $setStatus '○ Steam 계정을 선택해 주세요' '목록에서 사용할 계정을 선택하면 현재 설정을 확인할 수 있습니다.' $offFore $offBack
+                return
+            }
             & $setStatus '○ 확인 불가 — 스팀 계정을 찾지 못했습니다' `
                          '스팀이 설치되어 있는지 확인한 뒤 [다시 검사]를 눌러 주세요.' $offFore $offBack
             return
@@ -2011,15 +2090,23 @@ function Show-MainWindow {
 
         $cmbAccount.Items.Clear()
         if ($script:SteamPath) {
-            $script:Accounts = @(Get-SteamAccounts -SteamPath $script:SteamPath)
+            $namesUnavailable = $false
+            $script:Accounts = @(Get-SteamAccounts -SteamPath $script:SteamPath -LoginReadFailed ([ref]$namesUnavailable))
+            if ($namesUnavailable) { & $writeLog '계정 이름을 읽을 수 없어 숫자 ID로 표시합니다. 나중에 다시 검사할 수 있습니다.' }
+            $selectedIndex = -1
             # Destiny 2 는 무료라 어느 계정에나 블록이 있어 구분에 쓸 수 없다.
             # 마지막 사용 날짜가 실제로 쓰는 계정을 가장 잘 알려준다.
             foreach ($acc in $script:Accounts) {
+                if ($acc.AccountId -eq $script:SelectedAccountId) { $selectedIndex = $cmbAccount.Items.Count }
                 $suffix = ''
                 if ($acc.IsMostRecent) { $suffix = '  ← 자동 로그인 계정' }
                 [void]$cmbAccount.Items.Add(('{0}  ·  최근 사용 {1}  (ID {2}){3}' -f $acc.Label, $acc.LastWrite.ToString('yyyy-MM-dd'), $acc.AccountId, $suffix))
             }
-            if ($cmbAccount.Items.Count -gt 0) { $cmbAccount.SelectedIndex = 0 }
+            if ($cmbAccount.Items.Count -gt 0) {
+                if (-not $script:SelectedAccountId) { $selectedIndex = 0 }
+                $cmbAccount.SelectedIndex = $selectedIndex
+                if ($selectedIndex -lt 0) { & $writeLog '선택했던 계정을 찾지 못했습니다. 사용할 계정을 다시 선택하세요.' }
+            }
         }
 
         & $refreshCurrent
@@ -2028,7 +2115,11 @@ function Show-MainWindow {
 
     $btnRefresh.Add_Click({ & $detect })
 
-    $cmbAccount.Add_SelectedIndexChanged({ & $refreshCurrent })
+    $cmbAccount.Add_SelectedIndexChanged({
+        $selected = & $getSelectedAccount
+        if ($selected) { $script:SelectedAccountId = $selected.AccountId }
+        & $refreshCurrent
+    })
 
     $btnDiag.Add_Click({
         try {
@@ -2150,8 +2241,13 @@ function Show-MainWindow {
             return
         }
         try {
+            $exePath = Join-Path $script:GameDir $script:ExeName
+            if ((Test-Path -LiteralPath $exePath) -and -not (Test-IsExecutable $exePath)) {
+                throw 'steamfix.exe의 MZ 헤더를 확인할 수 없습니다. 파일을 다시 받아 주세요.'
+            }
             $acc = & $getSelectedAccount
             if (-not $acc) {
+                if ($script:Accounts.Count -gt 0) { throw '수동 복사에 사용할 계정을 선택해 주세요.' }
                 $prefix = (New-LaunchString $script:GameDir) + ' '
                 $question = "계정 설정을 읽을 수 없어 앞에 넣을 부분만 복사합니다. Steam의 기존 실행 옵션을 확인하세요." +
                     [Environment]::NewLine + "빈 칸 또는 일반 게임 인수만 있으면 기존 내용을 유지하고 맨 앞에 붙여넣으세요. %command%나 기존 실행 파일 호출이 있으면 붙여넣지 마세요. 복사할까요?"
@@ -2178,7 +2274,7 @@ function Show-MainWindow {
     $btnApply.Add_Click({
         $acc = & $getSelectedAccount
         if (-not $acc) {
-            Show-Note '설정할 Steam 계정을 찾지 못했습니다.' -Icon 'Warning'
+            Show-Note '설정할 Steam 계정을 선택해 주세요.' -Icon 'Warning'
             return
         }
         if (-not $script:GameDir) {
@@ -2187,7 +2283,24 @@ function Show-MainWindow {
         }
 
         $exePath = Join-Path $script:GameDir $script:ExeName
-        if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+        $missing = -not [IO.File]::Exists($exePath)
+        if ((-not $missing -or [IO.Directory]::Exists($exePath)) -and -not (Test-IsExecutable $exePath)) {
+            Show-Note 'steamfix.exe의 MZ 헤더를 확인할 수 없습니다. 파일을 다시 받은 뒤 적용하세요.' -Icon 'Warning'
+            return
+        }
+        $part = New-LaunchString $script:GameDir
+        # Steam이 파일을 잠근 경우에는 종료 절차를 거쳐 다시 읽는다.
+        try { $existing = Get-LaunchOptions -LocalConfigPath $acc.LocalConfig } catch { $existing = $null }
+        try {
+            if ($null -ne $existing -and [string]::Equals((Merge-LaunchOptions $existing $part), $existing, 'Ordinal')) {
+                Show-Note '이미 같은 실행 옵션이 설정되어 있습니다.' -Title '변경 없음'
+                return
+            }
+        } catch {
+            Show-Failure -Text '설정을 확인하지 못했습니다.' -Detail $_.Exception.Message
+            return
+        }
+        if ($missing) {
             $ask = "게임 폴더에 steamfix.exe 가 아직 없습니다.`n실행 옵션만 먼저 설정할까요?`n`n(나중에 파일을 넣으면 그대로 동작합니다)"
             if (-not (Confirm-Action -Text $ask -Title '확인' -Icon 'Warning')) { return }
         }
@@ -2195,7 +2308,8 @@ function Show-MainWindow {
         if (-not (& $ensureSteamClosed)) { return }
 
         try {
-            $text = (Read-LocalConfig $acc.LocalConfig).Text
+            $snapshot = Read-LocalConfig $acc.LocalConfig
+            $text = $snapshot.Text
             $existing = Get-LaunchOptions -Text $text
             if ($null -eq $existing) { throw 'localconfig.vdf 구조를 읽지 못했습니다.' }
 
@@ -2206,8 +2320,16 @@ function Show-MainWindow {
                 if (-not (Confirm-Action -Text $ask -Title '기존 실행 옵션 확인')) { & $writeLog '취소했습니다.'; return }
             }
 
+            if ([string]::Equals($existing, $newValue, 'Ordinal')) {
+                Show-Note '이미 같은 실행 옵션이 설정되어 있습니다.' -Title '변경 없음'
+                return
+            }
+            if ((-not $missing -or (Test-Path -LiteralPath $exePath)) -and -not (Test-IsExecutable $exePath)) {
+                Show-Note 'steamfix.exe가 변경됐거나 MZ 헤더를 확인할 수 없습니다. 파일을 확인한 뒤 다시 시도하세요.' -Icon 'Warning'
+                return
+            }
             $updated = Set-LaunchOptionsText -Text $text -NewValue $newValue
-            $saved   = Save-LocalConfig -Path $acc.LocalConfig -Text $updated -ExpectedText $text -AccountId $acc.AccountId
+            $saved   = Save-LocalConfig -Path $acc.LocalConfig -Text $updated -ExpectedText $text -ExpectedBytes $snapshot.Bytes -AccountId $acc.AccountId
 
             & $writeLog ('설정 완료: {0}' -f $newValue)
             & $writeLog ('백업 저장: {0}' -f $saved.Path)
@@ -2273,7 +2395,8 @@ function Show-MainWindow {
         try {
             # Steam 은 종료하면서 localconfig.vdf 를 다시 쓴다. 위에서 읽어둔 값은
             # 이미 낡았을 수 있으므로, 실제로 고치기 직전에 다시 읽는다.
-            $text = (Read-LocalConfig $acc.LocalConfig).Text
+            $snapshot = Read-LocalConfig $acc.LocalConfig
+            $text = $snapshot.Text
             $existing = Get-LaunchOptions -Text $text
             if ($null -eq $existing) { throw 'Steam 계정의 실행 옵션을 읽을 수 없습니다.' }
             $recovery = @(Get-RecoveryFiles -GameDir $script:GameDir -Options $existing)
@@ -2291,7 +2414,7 @@ function Show-MainWindow {
             }
 
             $updated = Set-LaunchOptionsText -Text $text -NewValue $newValue
-            $saved   = Save-LocalConfig -Path $acc.LocalConfig -Text $updated -ExpectedText $text -AccountId $acc.AccountId
+            $saved   = Save-LocalConfig -Path $acc.LocalConfig -Text $updated -ExpectedText $text -ExpectedBytes $snapshot.Bytes -AccountId $acc.AccountId
 
             & $writeLog ('되돌리기 완료. 남은 실행 옵션: <{0}>' -f $newValue)
             & $writeLog ('백업 저장: {0}' -f $saved.Path)
