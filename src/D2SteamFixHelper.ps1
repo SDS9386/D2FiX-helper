@@ -48,7 +48,7 @@ function Skip-VdfWhitespace {
     param([string]$Text, [hashtable]$Cur, [int]$End)
     while ($Cur.i -lt $End) {
         $c = $Text[$Cur.i]
-        if ($c -eq ' ' -or $c -eq "`t" -or $c -eq "`r" -or $c -eq "`n") { $Cur.i++; continue }
+        if ([char]::IsWhiteSpace($c)) { $Cur.i++; continue }
         if ($c -eq '/' -and ($Cur.i + 1) -lt $End -and $Text[$Cur.i + 1] -eq '/') {
             while ($Cur.i -lt $End -and $Text[$Cur.i] -ne "`n") { $Cur.i++ }
             continue
@@ -209,7 +209,7 @@ function Get-CanonicalPath {
             if ($real) { $parts = @($real.Name) + $parts } else { $parts = @($dir.Name) + $parts }
             $dir = $dir.Parent
         }
-        return ($dir.Name.ToUpper() + ($parts -join '\'))
+        return [IO.Path]::Combine($dir.FullName, ($parts -join '\'))
     }
     catch { return $Path }
 }
@@ -223,7 +223,7 @@ function Get-SteamPath {
             $value = [string]$props.$name
             if (-not $value) { continue }
             $value = $value -replace '/', '\'
-            if (Test-Path $value) { return (Get-CanonicalPath -Path $value) }
+            if (Test-Path -LiteralPath $value -PathType Container) { return (Get-CanonicalPath -Path $value) }
         }
     }
     return $null
@@ -236,7 +236,7 @@ function Get-SteamLibraries {
     $libs.Add($SteamPath)
 
     $vdf = Join-Path $SteamPath 'steamapps\libraryfolders.vdf'
-    if (Test-Path $vdf) {
+    if (Test-Path -LiteralPath $vdf -PathType Leaf) {
         $text = [System.IO.File]::ReadAllText($vdf)
         $root = Find-VdfBlock -Text $text -Path @('libraryfolders')
         if ($root) {
@@ -244,7 +244,7 @@ function Get-SteamLibraries {
                 if ($entry.Kind -ne 'block') { continue }
                 foreach ($child in (Get-VdfEntries -Text $text -Start $entry.ContentStart -End $entry.ContentEnd)) {
                     if ($child.Kind -eq 'value' -and [string]::Equals($child.Key, 'path', 'OrdinalIgnoreCase')) {
-                        if ($child.Value -and (Test-Path $child.Value)) { $libs.Add((Get-CanonicalPath -Path $child.Value)) }
+                        if ($child.Value -and (Test-Path -LiteralPath $child.Value -PathType Container)) { $libs.Add((Get-CanonicalPath -Path $child.Value)) }
                     }
                 }
             }
@@ -269,7 +269,7 @@ function Get-Destiny2Path {
         $installDir = $null
 
         $acf = Join-Path $lib ('steamapps\appmanifest_{0}.acf' -f $script:AppId)
-        if (Test-Path $acf) {
+        if (Test-Path -LiteralPath $acf -PathType Leaf) {
             $text  = [System.IO.File]::ReadAllText($acf)
             $state = Find-VdfBlock -Text $text -Path @('AppState')
             if ($state) {
@@ -282,9 +282,9 @@ function Get-Destiny2Path {
         if (-not $installDir) { $installDir = $script:GameName }
 
         $full = Join-Path $lib ('steamapps\common\{0}' -f $installDir)
-        if (-not (Test-Path $full)) { continue }
+        if (-not (Test-Path -LiteralPath $full -PathType Container)) { continue }
 
-        if (Test-Path (Join-Path $full 'destiny2.exe')) { $withGame += $full }
+        if (Test-GameFilesPresent $full) { $withGame += $full }
         else { $folderOnly += $full }
     }
 
@@ -298,7 +298,7 @@ function Get-Destiny2Path {
 function Test-GameFilesPresent {
     param([string]$GameDir)
     if (-not $GameDir) { return $false }
-    return (Test-Path (Join-Path $GameDir 'destiny2.exe'))
+    return (Test-Path -PathType Leaf -LiteralPath (Join-Path $GameDir 'destiny2.exe'))
 }
 
 # steamfix 는 자기 옆에 steamfix.log 와 steamfix.dat 를 만든다. 그 폴더에 쓰기 권한이
@@ -308,7 +308,7 @@ function Test-GameFilesPresent {
 function Test-FolderWritable {
     param([string]$Path)
 
-    if (-not $Path -or -not (Test-Path $Path)) { return $false }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $false }
     $probe = Join-Path $Path ('.d2sfh-write-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
     try {
         [System.IO.File]::WriteAllText($probe, 'x')
@@ -326,13 +326,13 @@ function Get-SteamAccounts {
 
     $accounts = @()
     $userdata = Join-Path $SteamPath 'userdata'
-    if (-not (Test-Path $userdata)) { return $accounts }
+    if (-not (Test-Path -LiteralPath $userdata -PathType Container)) { return $accounts }
 
     $names      = @{}
     $mostRecent = $null
 
     $loginUsers = Join-Path $SteamPath 'config\loginusers.vdf'
-    if (Test-Path $loginUsers) {
+    if (Test-Path -LiteralPath $loginUsers -PathType Leaf) {
         $text  = [System.IO.File]::ReadAllText($loginUsers)
         $users = Find-VdfBlock -Text $text -Path @('users')
         if ($users) {
@@ -361,10 +361,10 @@ function Get-SteamAccounts {
         }
     }
 
-    foreach ($dir in (Get-ChildItem -Path $userdata -Directory -ErrorAction SilentlyContinue)) {
+    foreach ($dir in (Get-ChildItem -LiteralPath $userdata -Directory -ErrorAction SilentlyContinue)) {
         if ($dir.Name -eq '0' -or $dir.Name -eq 'ac') { continue }
         $localConfig = Join-Path $dir.FullName 'config\localconfig.vdf'
-        if (-not (Test-Path $localConfig)) { continue }
+        if (-not (Test-Path -LiteralPath $localConfig -PathType Leaf)) { continue }
 
         $label = $names[$dir.Name]
         if (-not $label) { $label = "계정 $($dir.Name)" }
@@ -374,7 +374,7 @@ function Get-SteamAccounts {
             Label        = $label
             LocalConfig  = $localConfig
             IsMostRecent = ($dir.Name -eq $mostRecent)
-            LastWrite    = (Get-Item $localConfig).LastWriteTime
+            LastWrite    = (Get-Item -LiteralPath $localConfig).LastWriteTime
         }
     }
 
@@ -410,7 +410,8 @@ function Get-LaunchOptionExePath {
 function Get-LaunchOptions {
     param([string]$LocalConfigPath, [string]$Text)
 
-    if (-not $PSBoundParameters.ContainsKey('Text')) { $Text = [IO.File]::ReadAllText($LocalConfigPath) }
+    if (-not $PSBoundParameters.ContainsKey('Text')) { $Text = (Read-LocalConfig $LocalConfigPath).Text }
+    try { Assert-VdfDocument $Text } catch { return $null }
     $apps = Find-VdfBlock -Text $text -Path @('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps')
     if (-not $apps) { return $null }
 
@@ -425,8 +426,55 @@ function Get-LaunchOptions {
     return ''
 }
 
+# 편집할 앱 이외의 블록도 포함해 키/값의 짝, 따옴표, 중괄호를 확인한다.
+function Assert-VdfDocument {
+    param([string]$Text)
+    $pattern = [regex]'\G(?:\s+|//[^\n]*|"(?:[^"\\]|\\[\s\S])*"|[{}]|[^\s{}"]+)'
+    $depth = 0
+    $wantKey = $true
+    $offset = 0
+    for ($token = $pattern.Match($Text); $token.Success; $token = $token.NextMatch()) {
+        $offset += $token.Length
+        $first = $token.Value[0]
+        if ([char]::IsWhiteSpace($first) -or $token.Value.StartsWith('//')) { continue }
+        if ($first -eq '{') {
+            if ($wantKey) { throw 'VDF 블록 앞에 키가 없습니다.' }
+            $depth++
+            $wantKey = $true
+        } elseif ($first -eq '}') {
+            if (-not $wantKey -or $depth -eq 0) { throw 'VDF 키/값 또는 중괄호가 맞지 않습니다.' }
+            $depth--
+        } else {
+            $wantKey = -not $wantKey
+        }
+    }
+    if ($offset -ne $Text.Length -or $depth -ne 0 -or -not $wantKey) {
+        throw 'VDF 구조 또는 따옴표가 손상되었습니다. 원본 파일을 확인해 주세요.'
+    }
+}
+
+function Read-LocalConfig {
+    param([string]$Path)
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $head = [BitConverter]::ToString($bytes, 0, [Math]::Min(4, $bytes.Length))
+    $offset = 0
+    if ($head -like 'FF-FE-00-00*' -or $head -like '00-00-FE-FF*') { throw 'UTF-32 VDF는 지원하지 않습니다.' }
+    if ($head -like 'FF-FE*' -or $head -like 'FE-FF*') {
+        $encoding = [Text.UnicodeEncoding]::new(($bytes[0] -eq 0xFE), $true, $true)
+        $offset = 2
+    } else {
+        $bom = $head -like 'EF-BB-BF*'
+        $encoding = [Text.UTF8Encoding]::new($bom, $true)
+        if ($bom) { $offset = 3 }
+    }
+    $value = $encoding.GetString($bytes, $offset, $bytes.Length - $offset)
+    if ($value.Contains([char]0)) { throw '지원하지 않는 VDF 인코딩 또는 NUL 문자입니다.' }
+    return [pscustomobject]@{ Text = $value; Encoding = $encoding }
+}
+
 function Set-LaunchOptionsText {
     param([string]$Text, [string]$NewValue)
+    Assert-VdfDocument $Text
 
     $apps = Find-VdfBlock -Text $Text -Path @('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps')
     if (-not $apps) { throw 'localconfig.vdf 안에서 apps 섹션을 찾지 못했습니다. Steam을 한 번 실행한 뒤 다시 시도해 주세요.' }
@@ -459,35 +507,48 @@ function Set-LaunchOptionsText {
     return $Text.Insert($appBlock.ContentStart, $insert)
 }
 
+# 도우미가 기록하는 선두 실행 파일과 독립된 %command%만 래퍼로 인정한다.
+function Get-SteamFixWrapper {
+    param([string]$Options)
+    $match = [regex]::Match($Options, '^\s*(?:"(?<exe>[^"]+)"|(?<exe>[^\s"]+))\s+%command%(?:\s|$)', 'IgnoreCase')
+    if (-not $match.Success) { return }
+    $exe = $match.Groups['exe'].Value
+    if ($exe -notmatch '^(?:[A-Z]:[\\/]|[\\/]{2})' -or ($exe -split '[\\/]')[-1] -ine 'steamfix.exe') { return }
+    return [pscustomobject]@{ Exe = $exe; Arguments = $Options.Substring($match.Length) }
+}
+
 function Merge-LaunchOptions {
     param([string]$Existing, [string]$SteamFixPart)
-
-    $rest = [regex]::Replace($Existing, '"[^"]*steamfix\.exe"\s*', '', 'IgnoreCase')
-    $rest = [regex]::Replace($rest, '(?<!\S)\S*steamfix\.exe(?!\S)\s*', '', 'IgnoreCase')
-    $rest = [regex]::Replace($rest, '%command%\s*', '', 'IgnoreCase')
-    $rest = $rest.Trim()
-
-    if ($rest) { return $SteamFixPart + ' ' + $rest }
+    $wrapper = Get-SteamFixWrapper $Existing
+    $arguments = $Existing
+    if ($wrapper) {
+        $arguments = $wrapper.Arguments
+        $target = (Get-SteamFixWrapper $SteamFixPart).Exe
+        if ($target -ine $wrapper.Exe) {
+            $markers = @(Get-RecoveryFiles -Options $Existing -GameDir ([IO.Path]::GetDirectoryName($target)))
+            if ($markers.Count) {
+                throw ("경로 변경 전에 권한 복구 파일을 확인하세요. 게임 종료 후에도 남으면 이전 위치의 공식 steamfix.exe로 복구하세요. 파일은 직접 삭제하지 마세요." + [Environment]::NewLine + ($markers -join [Environment]::NewLine))
+            }
+        }
+    }
+    if ($arguments -match '%command%') { throw '기존 실행 옵션에 별도의 %command% 호출이 있어 자동으로 병합할 수 없습니다. Steam 속성에서 기존 호출을 확인하세요.' }
+    if ($arguments.Length) { return $SteamFixPart + ' ' + $arguments }
     return $SteamFixPart
 }
 
 function Remove-SteamFixFromOptions {
     param([string]$Existing)
-
-    $rest = [regex]::Replace($Existing, '"[^"]*steamfix\.exe"\s*', '', 'IgnoreCase')
-    $rest = [regex]::Replace($rest, '(?<!\S)\S*steamfix\.exe(?!\S)\s*', '', 'IgnoreCase')
-    if ($rest -eq $Existing) { return $Existing }
-
-    $rest = [regex]::Replace($rest, '^\s*%command%\s*', '', 'IgnoreCase')
-    return $rest.Trim()
+    $wrapper = Get-SteamFixWrapper $Existing
+    if ($wrapper) { return $wrapper.Arguments }
+    return $Existing
 }
 
 # 백업은 그냥 두면 한없이 쌓인다. 한 개가 250KB 쯤 되므로 최근 것만 남긴다.
 function Remove-OldBackup {
     param([string]$Dir, [int]$Keep = 20)
 
-    if (-not (Test-Path $Dir)) { return 0 }
-    $files = @(Get-ChildItem -Path $Dir -Filter 'localconfig-*.vdf.bak' -File -ErrorAction SilentlyContinue |
+    if (-not (Test-Path -LiteralPath $Dir)) { return 0 }
+    $files = @(Get-ChildItem -LiteralPath $Dir -Filter 'localconfig-*.vdf.bak' -File -ErrorAction SilentlyContinue |
                Sort-Object LastWriteTime -Descending)
     $old = @($files | Select-Object -Skip $Keep)
     foreach ($f in $old) { Remove-Item -LiteralPath $f.FullName -Force -ErrorAction SilentlyContinue }
@@ -506,12 +567,13 @@ function Save-LocalConfig {
     # 교체 전까지 쓰기 핸들을 차단하고, 사용자가 확인한 내용과 현재 파일을 비교한다.
     $guard = [IO.File]::Open($Path, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
     try {
-        if (-not [string]::Equals([IO.File]::ReadAllText($Path), $ExpectedText, 'Ordinal')) {
+        $original = Read-LocalConfig $Path
+        if (-not [string]::Equals($original.Text, $ExpectedText, 'Ordinal')) {
             throw '확인 후 Steam 설정이 변경되었습니다. 다시 시도해 주세요.'
         }
         [IO.File]::Copy($Path, $backup, $false)
         [IO.File]::SetLastWriteTime($backup, [DateTime]::Now)
-        [IO.File]::WriteAllText($temp, $Text, (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText($temp, $Text, $original.Encoding)
         [IO.File]::Replace($temp, $Path, [System.Management.Automation.Language.NullString]::Value)
     }
     finally {
@@ -542,7 +604,8 @@ function Test-IsExecutable {
 # 문제가 생긴 PC 를 직접 볼 수 없을 때, 원인을 가르는 항목을 한 번에 모아준다.
 # 화면 캡처보다 정확하고, 주고받는 횟수를 줄인다.
 function Get-DiagnosticReport {
-    param([string]$SteamPath, [string]$GameDir, $Accounts)
+    param([string]$SteamPath, [string]$GameDir, $Accounts, [string]$SelectedAccountId, [ref]$FileCheckDir)
+    if ($FileCheckDir) { $FileCheckDir.Value = $GameDir }
 
     $out = New-Object System.Collections.Generic.List[string]
     $add = { param([string]$line) $out.Add($line) }
@@ -574,13 +637,13 @@ function Get-DiagnosticReport {
     if ($GameDir) {
         & $add ('경로          : {0}' -f $GameDir)
         & $add ('destiny2.exe  : {0}' -f $(if (Test-GameFilesPresent -GameDir $GameDir) { '있음' } else { '없음  <-- 빈 폴더를 잡았을 수 있음' }))
-        & $add ('쓰기 권한     : {0}' -f $(if (Test-FolderWritable -Path $GameDir) { '있음' } else { '없음  <-- steamfix 가 로그를 못 만들어 즉시 종료됨' }))
+        & $add ('쓰기 권한     : {0}' -f $(if (Test-FolderWritable -Path $GameDir) { '있음' } else { '없음 (로그 생성 권한 확인 필요)' }))
 
         $exe = Join-Path $GameDir $script:ExeName
         if (Test-Path -LiteralPath $exe) {
             $fi = Get-Item -LiteralPath $exe
             & $add ('steamfix.exe  : 있음 ({0:N0} bytes, {1}, 실행파일={2})' -f $fi.Length, $fi.LastWriteTime, (Test-IsExecutable -Path $exe))
-            & $add ('  차단 여부   : {0}' -f $(if (Test-FileBlocked -Path $exe) { '차단됨  <-- 윈도우가 실행을 막습니다. 차단 해제 필요' } else { '정상' }))
+            & $add ('  다운로드 출처 표시: {0}' -f $(if (Test-DownloadMarker -Path $exe) { '있음 (실행 차단 여부는 알 수 없음)' } else { '없음' }))
         }
         else { & $add 'steamfix.exe  : 없음  <-- 게임 폴더에 넣어야 함' }
 
@@ -589,15 +652,16 @@ function Get-DiagnosticReport {
             $lf = Get-Item -LiteralPath $log
             & $add ('steamfix.log  : 있음 ({0:N0} bytes, {1})' -f $lf.Length, $lf.LastWriteTime)
         }
-        else { & $add 'steamfix.log  : 없음  <-- steamfix 가 시작조차 못 했다는 뜻' }
+        else { & $add 'steamfix.log  : 없음' }
 
         $dat = Join-Path $GameDir 'steamfix.dat'
-        & $add ('steamfix.dat  : {0}' -f $(if (Test-Path -LiteralPath $dat) { '있음  <-- 실행 중이거나 권한 복구가 남아 있음 (삭제 금지)' } else { '없음 (정상)' }))
+        & $add ('steamfix.dat  : {0}' -f $(if (Test-Path -LiteralPath $dat) { '있음  <-- 실행 중이거나 권한 복구가 남아 있음 (삭제 금지)' } else { '없음' }))
     }
     else { & $add '경로          : 찾지 못함' }
     & $add ''
 
     & $add '[실행 옵션]'
+    $accountLogFound = $false
     foreach ($acc in @($Accounts)) {
         if (-not $acc) { continue }
         $opt = $null
@@ -607,24 +671,32 @@ function Get-DiagnosticReport {
         elseif ($opt -eq '')     { & $add '  (비어 있음)' }
         else {
             & $add ('  원문        : {0}' -f $opt)
-            $exePath = Get-LaunchOptionExePath -Options $opt
-            & $add ('  실행 파일   : {0}' -f $exePath)
-            if ($exePath) {
-                $exists = Test-Path -LiteralPath $exePath
-                & $add ('  그 경로 존재: {0}' -f $(if ($exists) { '예' } else { '아니오  <-- 스팀이 여기서 실패함' }))
-                if ($opt -match 'steamfix\.exe' -and $opt -notmatch '^\s*"') {
-                    & $add '  주의        : 따옴표가 없습니다. 공백에서 잘려 실행에 실패합니다.'
+            $state = Get-ConfiguredSteamFix $opt
+            if ($state) {
+                if ($FileCheckDir -and $acc.AccountId -eq $SelectedAccountId) {
+                    $FileCheckDir.Value = [IO.Path]::GetDirectoryName($state.Exe)
                 }
+                & $add ('  계정 실행 파일: {0}' -f $state.Exe)
+                & $add ('  파일 확인: {0}' -f $state.Message)
+                & $add ('  계정 로그: {0} ({1})' -f $state.LogPath, $(if ($state.HasLog) { '있음' } else { '없음' }))
+                if ($state.HasLog) {
+                    $accountLogFound = $true
+                    & $add '  [계정 로그 마지막 10줄]'
+                    try { foreach ($line in (Get-Content -LiteralPath $state.LogPath -Encoding UTF8 -Tail 10)) { & $add $line } }
+                    catch { & $add '  (읽기 실패)' }
+                }
+            } elseif ($opt -match '%command%') {
+                & $add ('  별도 실행 호출의 선두 항목: {0}' -f (Get-LaunchOptionExePath $opt))
             }
         }
     }
     & $add ''
 
     # 로그가 있으면 마지막 부분이 가장 중요한 단서다.
-    if ($GameDir) {
+    if ($GameDir -and -not $accountLogFound) {
         $log = Join-Path $GameDir 'steamfix.log'
         if (Test-Path -LiteralPath $log) {
-            & $add '[steamfix.log 마지막 10줄]'
+            & $add '[탐지한 게임 폴더의 steamfix.log 마지막 10줄]'
             try {
                 foreach ($line in (Get-Content -LiteralPath $log -Encoding UTF8 -Tail 10)) { & $add $line }
             }
@@ -635,25 +707,14 @@ function Get-DiagnosticReport {
     return ($out -join [Environment]::NewLine)
 }
 
-# 인터넷에서 받은 파일에는 Zone.Identifier 라는 표시가 붙는다. 이게 붙어 있으면
-# 윈도우나 백신이 실행을 막을 수 있는데, 파일은 그대로 있어서 눈에 띄지 않는다.
-# 스팀이 실행에 실패하고 steamfix 는 시작조차 못 하므로 로그도 남지 않는다.
-function Test-FileBlocked {
+# Zone.Identifier는 다운로드 출처를 나타낸다. 실행 차단 여부는 별도로 확인해야 한다.
+function Test-DownloadMarker {
     param([string]$Path)
 
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $false }
     try {
         $zone = Get-Item -LiteralPath $Path -Stream 'Zone.Identifier' -ErrorAction Stop
         return ($null -ne $zone)
-    }
-    catch { return $false }
-}
-
-function Unblock-DownloadedFile {
-    param([string]$Path)
-    try {
-        Unblock-File -LiteralPath $Path -ErrorAction Stop
-        return $true
     }
     catch { return $false }
 }
@@ -711,7 +772,7 @@ function Get-ExitCodeHint {
     return $script:ExitCodeHints[([string][int]$Code)]
 }
 
-# 백신이 막고 있는지 가리는 가장 확실한 방법.
+# 파일이 존재하며 첫 두 바이트가 MZ인지 확인한다.
 # v1.1.0부터 직접 실행은 복구 모드다. 진단에서 실행하거나 강제 종료하지 않는다.
 function Test-SteamFixFile {
     param([string]$GameDir)
@@ -731,19 +792,34 @@ function Test-SteamFixFile {
     return $result
 }
 
-# 설정 경로와 현재 탐지 경로를 모두 확인한다. 백업은 직접 삭제하지 않는다.
+# 선택한 계정의 실행 옵션에 지정된 파일과 같은 위치의 로그를 확인한다.
+function Get-ConfiguredSteamFix {
+    param([string]$Options)
+    $wrapper = Get-SteamFixWrapper $Options
+    if (-not $wrapper) { return }
+    $dir = [IO.Path]::GetDirectoryName($wrapper.Exe)
+    $log = [IO.Path]::Combine($dir, 'steamfix.log')
+    $exists = [IO.File]::Exists($wrapper.Exe)
+    $header = $exists -and (Test-IsExecutable $wrapper.Exe)
+    $message = if (-not $exists) { '실행 파일을 찾을 수 없습니다.' }
+               elseif (-not $header) { 'MZ 헤더를 확인할 수 없습니다.' }
+               else { 'MZ 헤더 확인' }
+    return [pscustomobject]@{ Exe = $wrapper.Exe; ValidHeader = $header; Message = $message
+        LogPath = $log; HasLog = [IO.File]::Exists($log) }
+}
+
+# 설정 경로와 현재 탐지 경로를 모두 확인한다. 복구 파일은 읽기만 한다.
 function Get-RecoveryFiles {
     param([string]$GameDir, [string]$Options)
     $dirs = @()
     if ($GameDir) { $dirs += $GameDir }
-    $exe = Get-LaunchOptionExePath -Options $Options
-    if ($exe -and [IO.Path]::IsPathRooted($exe) -and
-        [IO.Path]::GetFileName($exe) -ieq 'steamfix.exe') {
+    $exe = (Get-SteamFixWrapper $Options).Exe
+    if ($exe) {
         $dirs += [IO.Path]::GetDirectoryName($exe)
     }
     foreach ($dir in ($dirs | Select-Object -Unique)) {
         foreach ($name in @('steamfix.dat', 'steamfix.dat.tmp', 'steamfix.dat.old')) {
-            $path = Join-Path $dir $name
+            $path = [IO.Path]::Combine($dir, $name)
             if (Test-Path -LiteralPath $path) { $path }
         }
     }
@@ -757,7 +833,7 @@ function Stop-SteamClient {
     param([string]$SteamPath)
 
     $exe = Join-Path $SteamPath 'steam.exe'
-    if (Test-Path $exe) { Start-Process -FilePath $exe -ArgumentList '-shutdown' | Out-Null }
+    if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe -ArgumentList '-shutdown' | Out-Null }
     for ($n = 0; $n -lt 40; $n++) {
         if (-not (Test-SteamRunning)) { return $true }
         Start-Sleep -Milliseconds 500
@@ -766,16 +842,16 @@ function Stop-SteamClient {
 }
 
 function Get-Settings {
-    if (Test-Path $script:SettingsPath) {
-        try { return (Get-Content -Path $script:SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+    if (Test-Path -LiteralPath $script:SettingsPath) {
+        try { return (Get-Content -LiteralPath $script:SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
     }
     return $null
 }
 
 function Save-Settings {
     param($Settings)
-    if (-not (Test-Path $script:StateDir)) { New-Item -ItemType Directory -Path $script:StateDir -Force | Out-Null }
-    $Settings | ConvertTo-Json | Set-Content -Path $script:SettingsPath -Encoding UTF8
+    [void][IO.Directory]::CreateDirectory($script:StateDir)
+    $Settings | ConvertTo-Json | Set-Content -LiteralPath $script:SettingsPath -Encoding UTF8
 }
 
 # ---------------------------------------------------------------------------
@@ -811,6 +887,13 @@ function Invoke-SelfTest {
             Write-Host ("         실제: <{0}>" -f $Actual)
             $script:tFail++
         }
+    }
+
+    function Assert-Rejected {
+        param([scriptblock]$Action, [string]$Name)
+        $rejected = $false
+        try { & $Action | Out-Null } catch { $rejected = $true }
+        Assert-Equal $true $rejected $Name
     }
 
     $script:tPass = 0
@@ -900,10 +983,10 @@ function Invoke-SelfTest {
     # 폴더 존재만 보면 그 빈 폴더를 잡아 실행 옵션이 엉뚱한 곳을 가리키게 된다.
     $fakeRoot = Join-Path $env:TEMP ('d2sfh-move-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
     $oldLib   = Join-Path $fakeRoot 'Steam'
-    $newLib   = Join-Path $fakeRoot 'NewDrive'
+    $newLib   = Join-Path $fakeRoot 'New[1]Drive'
     New-Item -ItemType Directory -Path (Join-Path $oldLib 'steamapps\common\Destiny 2') -Force | Out-Null   # 빈 껍데기
     New-Item -ItemType Directory -Path (Join-Path $newLib 'steamapps\common\Destiny 2') -Force | Out-Null
-    Set-Content -Path (Join-Path $newLib 'steamapps\common\Destiny 2\destiny2.exe') -Value 'MZ' -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $newLib 'steamapps\common\Destiny 2\destiny2.exe') -Value 'MZ' -Encoding Ascii
 
     $escOld = $oldLib -replace '\\', '\\'
     $escNew = $newLib -replace '\\', '\\'
@@ -925,7 +1008,7 @@ function Invoke-SelfTest {
     Assert-Equal $true  (Test-FolderWritable -Path (Join-Path $newLib 'steamapps\common\Destiny 2')) '쓸 수 있는 폴더는 writable'
     Assert-Equal $false (Test-FolderWritable -Path 'Z:\없는드라이브\게임') '없는 경로는 not writable'
     Assert-Equal $false (Test-FolderWritable -Path '') '빈 경로는 not writable'
-    Assert-Equal 0 (@(Get-ChildItem -Path (Join-Path $newLib 'steamapps\common\Destiny 2') -Force -Filter '.d2sfh-write-*').Count) '쓰기 검사 파일을 남기지 않음'
+    Assert-Equal 0 (@(Get-ChildItem -LiteralPath (Join-Path $newLib 'steamapps\common\Destiny 2') -Force -Filter '.d2sfh-write-*').Count) '쓰기 검사 파일을 남기지 않음'
 
     Remove-Item -LiteralPath $fakeRoot -Recurse -Force -ErrorAction SilentlyContinue
 
@@ -945,7 +1028,7 @@ function Invoke-SelfTest {
     $diagGame = Join-Path $diagRoot 'steamapps\common\Destiny 2'
     New-Item -ItemType Directory -Path (Join-Path $diagRoot 'steamapps') -Force | Out-Null
     New-Item -ItemType Directory -Path $diagGame -Force | Out-Null
-    Set-Content -Path (Join-Path $diagGame 'destiny2.exe') -Value 'MZ' -Encoding Ascii
+    Set-Content -LiteralPath (Join-Path $diagGame 'destiny2.exe') -Value 'MZ' -Encoding Ascii
 
     $report = Get-DiagnosticReport -SteamPath $diagRoot -GameDir $diagGame -Accounts @()
     Assert-Equal $true ($report -match '진단 정보')            '머리말 포함'
@@ -957,13 +1040,14 @@ function Invoke-SelfTest {
 
     # 인터넷에서 받은 파일 표시(Zone.Identifier) 감지와 해제
     $blockTarget = Join-Path $diagGame 'steamfix.exe'
-    Set-Content -Path $blockTarget -Value 'MZ' -Encoding Ascii
-    Assert-Equal $false (Test-FileBlocked -Path $blockTarget) '표시 없으면 차단 아님'
-    Set-Content -Path $blockTarget -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3" -Encoding Ascii
-    Assert-Equal $true  (Test-FileBlocked -Path $blockTarget) '표시 있으면 차단으로 판정'
-    Assert-Equal $true  (Unblock-DownloadedFile -Path $blockTarget) '차단 해제 성공'
-    Assert-Equal $false (Test-FileBlocked -Path $blockTarget) '해제 후 정상으로 판정'
-    Assert-Equal $false (Test-FileBlocked -Path (Join-Path $diagGame '없는파일.exe')) '없는 파일은 차단 아님'
+    Set-Content -LiteralPath $blockTarget -Value 'MZ' -Encoding Ascii
+    Assert-Equal $false (Test-DownloadMarker -Path $blockTarget) '출처 표시 없음'
+    Set-Content -LiteralPath $blockTarget -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3" -Encoding Ascii
+    Assert-Equal $true  (Test-DownloadMarker -Path $blockTarget) '다운로드 출처 표시 확인'
+    Remove-Item -LiteralPath $blockTarget -Stream 'Zone.Identifier'
+    Assert-Equal $true  ([IO.File]::Exists($blockTarget)) '임시 출처 표시 제거 후 본 파일 보존'
+    Assert-Equal $false (Test-DownloadMarker -Path $blockTarget) '제거 후 표시 없음'
+    Assert-Equal $false (Test-DownloadMarker -Path (Join-Path $diagGame '없는파일.exe')) '없는 파일은 차단 아님'
 
     $avOk = $true
     $avResult = $null
@@ -979,26 +1063,26 @@ function Invoke-SelfTest {
     # 오래된 것부터 25개를 만든다. 시각을 직접 지정해 순서를 확실히 한다.
     for ($n = 1; $n -le 25; $n++) {
         $f = Join-Path $bakDir ('localconfig-123456789-{0:D2}.vdf.bak' -f $n)
-        Set-Content -Path $f -Value "backup $n" -Encoding UTF8
+        Set-Content -LiteralPath $f -Value "backup $n" -Encoding UTF8
         (Get-Item -LiteralPath $f).LastWriteTime = (Get-Date).AddMinutes(-100 + $n)
     }
     # 정리 대상이 아닌 파일도 하나 섞어둔다
-    Set-Content -Path (Join-Path $bakDir 'settings.json') -Value '{}' -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $bakDir 'settings.json') -Value '{}' -Encoding UTF8
 
     $removed = Remove-OldBackup -Dir $bakDir -Keep 20
-    $left    = @(Get-ChildItem -Path $bakDir -Filter 'localconfig-*.vdf.bak' -File)
+    $left    = @(Get-ChildItem -LiteralPath $bakDir -Filter 'localconfig-*.vdf.bak' -File)
     Assert-Equal 5  $removed      '25개 중 5개 삭제'
     Assert-Equal 20 $left.Count   '20개 보관'
     Assert-Equal $true ($left.Name -contains 'localconfig-123456789-25.vdf.bak') '가장 최근 백업 보존'
     Assert-Equal $false ($left.Name -contains 'localconfig-123456789-01.vdf.bak') '가장 오래된 백업 삭제'
-    Assert-Equal $true (Test-Path (Join-Path $bakDir 'settings.json')) '백업이 아닌 파일은 건드리지 않음'
+    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $bakDir 'settings.json')) '백업이 아닌 파일은 건드리지 않음'
     Assert-Equal 0 (Remove-OldBackup -Dir $bakDir -Keep 20) '이미 정리된 폴더는 변화 없음'
     Remove-Item -LiteralPath $bakDir -Recurse -Force -ErrorAction SilentlyContinue
 
     Write-Host "`n== 내려받은 파일 형식 검사 ==" -ForegroundColor Cyan
     Assert-Equal $true (Test-IsExecutable -Path (Join-Path $env:WINDIR 'notepad.exe')) '실행 파일을 실행 파일로 판정'
     $notExe = Join-Path $env:TEMP ('d2sfh-notexe-{0}.exe' -f ([guid]::NewGuid().ToString('N')))
-    Set-Content -Path $notExe -Value '<html>404 Not Found</html>' -Encoding UTF8
+    Set-Content -LiteralPath $notExe -Value '<html>404 Not Found</html>' -Encoding UTF8
     Assert-Equal $false (Test-IsExecutable -Path $notExe) 'HTML 오류 페이지를 걸러냄'
     Remove-Item $notExe -Force -ErrorAction SilentlyContinue
     Assert-Equal $false (Test-IsExecutable -Path 'C:\존재하지\않는\경로.exe') '없는 파일은 false'
@@ -1109,7 +1193,7 @@ function Invoke-SelfTest {
     $accRoot = Join-Path $env:TEMP ('d2sfh-acc-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
     foreach ($id in @('11111111', '22222222', '44444444', '0')) {
         New-Item -ItemType Directory -Path (Join-Path $accRoot "userdata\$id\config") -Force | Out-Null
-        Set-Content -Path (Join-Path $accRoot "userdata\$id\config\localconfig.vdf") -Value '"UserLocalConfigStore"' -Encoding UTF8
+        Set-Content -LiteralPath (Join-Path $accRoot "userdata\$id\config\localconfig.vdf") -Value '"UserLocalConfigStore"' -Encoding UTF8
     }
     New-Item -ItemType Directory -Path (Join-Path $accRoot 'userdata\33333333') -Force | Out-Null   # config 폴더 없음
     New-Item -ItemType Directory -Path (Join-Path $accRoot 'config') -Force | Out-Null
@@ -1188,7 +1272,7 @@ function Invoke-SelfTest {
 
         Save-Settings ([pscustomobject]@{ GameDir = 'D:\내 게임\Destiny 2' })
         Assert-Equal 'D:\내 게임\Destiny 2' (Get-Settings).GameDir '설정 저장 후 다시 읽기'
-        Set-Content -Path $script:SettingsPath -Value '{ 망가진' -Encoding UTF8
+        Set-Content -LiteralPath $script:SettingsPath -Value '{ 망가진' -Encoding UTF8
         Assert-Null (Get-Settings) '깨진 설정 파일은 null (예외 아님)'
         Remove-Item -LiteralPath $script:SettingsPath -Force -ErrorAction SilentlyContinue
         Assert-Null (Get-Settings) '설정 파일이 없으면 null'
@@ -1236,8 +1320,81 @@ function Invoke-SelfTest {
     }
     finally { Remove-Item -LiteralPath $applyRoot -Recurse -Force }
 
+    $checkRoot = Join-Path $env:TEMP ('d2sfh-regression-' + [guid]::NewGuid().ToString('N'))
+    $previousState = $script:StateDir
+    try {
+        $script:StateDir = [IO.Directory]::CreateDirectory((Join-Path $checkRoot 'state[1]')).FullName
+        $oldDir = [IO.Directory]::CreateDirectory((Join-Path $checkRoot 'old[1]')).FullName
+        $newDir = [IO.Directory]::CreateDirectory((Join-Path $checkRoot 'new[2]')).FullName
+        $oldPart = New-LaunchString $oldDir
+        $newPart = New-LaunchString $newDir
+        $custom = '"C:\Tools\capture.exe" %command% -novid'
+        Assert-Rejected { Merge-LaunchOptions $custom $newPart } '외부 명령 호출은 병합 거부'
+        Assert-Equal $custom (Remove-SteamFixFromOptions $custom) '외부 명령 호출은 되돌려도 보존'
+        foreach ($flags in @('--profile "C:\Tools\mysteamfix.exe"', '-label "steamfix.exe" -fps 60', '  -novid   ')) {
+            Assert-Equal $flags (Remove-SteamFixFromOptions $flags) '실행 파일과 닮은 인수 및 공백 보존'
+            $merged = Merge-LaunchOptions $flags $newPart
+            Assert-Equal $flags (Remove-SteamFixFromOptions $merged) '병합한 뒤 인수 원문 복원'
+            Assert-Equal $merged (Merge-LaunchOptions $merged $newPart) '반복 적용 시 인수 중복 없음'
+        }
+        foreach ($name in 'steamfix.dat','steamfix.dat.tmp','steamfix.dat.old') {
+            $marker = Join-Path $oldDir $name
+            [IO.File]::WriteAllText($marker, '복구')
+            Assert-Rejected { Merge-LaunchOptions $oldPart $newPart } '이전 폴더 복구 파일이 있으면 경로 변경 거부'
+            [IO.File]::Delete($marker)
+        }
+        Assert-Equal $newPart (Merge-LaunchOptions $oldPart $newPart) '복구 파일이 없으면 경로 변경'
+        foreach ($invalid in @($sample.TrimEnd().TrimEnd('}'), ($sample + ' }'), ($sample + ' "key"'), ($sample + ' "key" "unfinished'), ($sample + ' "key" { "x" }'))) {
+            Assert-Rejected { Set-LaunchOptionsText $invalid $newPart } '다른 블록까지 손상된 VDF 쓰기 거부'
+        }
+        $config = Join-Path $oldDir 'localconfig.vdf'
+        foreach ($encoding in @([Text.UTF8Encoding]::new($false,$true), [Text.UTF8Encoding]::new($true,$true),
+                                [Text.UnicodeEncoding]::new($false,$true,$true), [Text.UnicodeEncoding]::new($true,$true,$true))) {
+            [IO.File]::WriteAllText($config, $sample, $encoding)
+            $original = (Get-FileHash -LiteralPath $config).Hash
+            $change = Set-LaunchOptionsText $sample $oldPart
+            $saved = Save-LocalConfig $config $change '42' $sample
+            $expectedFile = Join-Path $checkRoot 'expected.vdf'
+            [IO.File]::WriteAllText($expectedFile, $change, $encoding)
+            Assert-Equal $original (Get-FileHash -LiteralPath $saved.Path).Hash '백업 전체 바이트 보존'
+            Assert-Equal (Get-FileHash -LiteralPath $expectedFile).Hash (Get-FileHash -LiteralPath $config).Hash '원본 인코딩과 BOM 보존'
+            Assert-Equal $oldPart (Get-LaunchOptions -LocalConfigPath $config) '설정 인코딩 왕복'
+        }
+        foreach ($badBytes in @([byte[]](0xC3,0x28), [byte[]](0xFF,0xFE,0x00,0xD8), [byte[]](65,0,66,0))) {
+            [IO.File]::WriteAllBytes($config, $badBytes)
+            $original = (Get-FileHash -LiteralPath $config).Hash
+            Assert-Rejected { Read-LocalConfig $config } '깨진 문자 또는 NUL 포함 파일 읽기 거부'
+            Assert-Rejected { Save-LocalConfig $config 'changed' '42' 'original' } '잘못된 인코딩으로 저장 거부'
+            Assert-Equal $original (Get-FileHash -LiteralPath $config).Hash '거부 시 원본 바이트 보존'
+        }
+        [IO.File]::WriteAllText((Join-Path $newDir 'steamfix.exe'), 'MZ')
+        [IO.File]::WriteAllText((Join-Path $oldDir 'steamfix.exe'), 'bad')
+        [IO.File]::WriteAllText((Join-Path $newDir 'steamfix.log'), 'NEW-LOG')
+        $state = Get-ConfiguredSteamFix $oldPart
+        Assert-Equal $false $state.ValidHeader '계정이 가리키는 실행 파일의 헤더 확인'
+        Assert-Equal $false $state.HasLog '별도 게임 폴더의 로그로 상태를 판단하지 않음'
+        [IO.File]::WriteAllText((Join-Path $oldDir 'steamfix.log'), 'OLD-LOG')
+        [IO.File]::WriteAllText($config, (Set-LaunchOptionsText $sample $oldPart))
+        $account = [pscustomobject]@{ AccountId = '42'; Label = '테스트'; LocalConfig = $config }
+        $fileDir = $null
+        $report = Get-DiagnosticReport -GameDir $newDir -Accounts @($account) -SelectedAccountId '42' -FileCheckDir ([ref]$fileDir)
+        Assert-Equal $oldDir $fileDir '정상 계정은 설정된 폴더를 진단창 파일 확인에 사용'
+        Assert-Equal $true $report.Contains('OLD-LOG') '계정이 사용하는 로그 내용 표시'
+        Assert-Equal $false $report.Contains('NEW-LOG') '다른 폴더 로그 내용을 계정 로그로 표시하지 않음'
+        Assert-Equal $true $report.Contains('MZ 헤더를 확인할 수 없습니다') '진단에 실제 설정 경로의 헤더 결과 포함'
+        foreach ($bytes in @([byte[]](0xC3,0x28), [byte[]](65,0,66,0))) {
+            [IO.File]::WriteAllBytes($config, $bytes)
+            $report = Get-DiagnosticReport -GameDir $newDir -Accounts @($account) -SelectedAccountId '42' -FileCheckDir ([ref]$fileDir)
+            Assert-Equal $true $report.Contains('읽기 실패') 'VDF 디코딩 실패를 진단 보고서에 표시'
+            Assert-Equal $newDir $fileDir 'VDF 디코딩 실패 시 탐지한 게임 폴더 사용'
+        }
+    } finally {
+        $script:StateDir = $previousState
+        Remove-Item -LiteralPath $checkRoot -Recurse -Force
+    }
+
     Write-Host "`n== 실제 설치 환경 (읽기 전용) ==" -ForegroundColor Cyan
-    $steam = Get-SteamPath
+    $steam = if ($env:D2STEAMFIX_SELFTEST_FIXTURES_ONLY -ne '1') { Get-SteamPath }
     if ($steam) {
         Write-Host ("  Steam 경로     : {0}" -f $steam)
         $game = Get-Destiny2Path -SteamPath $steam
@@ -1321,7 +1478,7 @@ function Invoke-SelfTest {
         }
     }
     else {
-        Write-Host "  Steam 미설치 환경" -ForegroundColor Yellow
+        Write-Host "  실제 설치 환경 검사 생략" -ForegroundColor Yellow
     }
 
     Write-Host ("`n결과: 성공 {0} / 실패 {1}`n" -f $script:tPass, $script:tFail) -ForegroundColor Cyan
@@ -1526,7 +1683,7 @@ function Show-DiagnosticWindow {
     $lblHead = New-UiLabel -Parent $dlg -Text '게임이 작동하지 않을 때, 아래 내용을 도와주는 사람에게 보내면 원인을 빨리 찾을 수 있습니다.' `
         -X 14 -Y 14 -W 720 -Anchor 'Top,Left,Right'
 
-    $lblSub = New-UiLabel -Parent $dlg -Text '문제가 있는 줄에는 <-- 표시가 붙습니다. 비밀번호 같은 개인 정보는 들어가지 않습니다.' `
+    $lblSub = New-UiLabel -Parent $dlg -Text '문제가 있는 줄에는 <-- 표시가 붙습니다. 공유 전에 계정 이름·ID, 경로, 실행 인수와 로그의 개인 정보를 가리세요.' `
         -X 14 -Y 34 -W 720 -ForeColor ([System.Drawing.Color]::FromArgb(95, 99, 104)) -Anchor 'Top,Left,Right'
 
     $txt = New-Object System.Windows.Forms.TextBox
@@ -1551,7 +1708,7 @@ function Show-DiagnosticWindow {
         try {
             $res = Test-SteamFixFile -GameDir $GameDir
             $note = if ($res.Blocked) { $res.Blocked } elseif ($res.Checked) { $res.Note } else { '게임 폴더를 먼저 지정해 주세요.' }
-            $txt.AppendText([Environment]::NewLine + '[파일 확인] ' + $note)
+            $txt.AppendText([Environment]::NewLine + "[파일 확인] $GameDir — $note")
             $lblDone.Text = '파일 확인 완료 (프로그램은 실행하지 않음)'
         }
         catch { $lblDone.Text = ('확인 실패: {0}' -f $_.Exception.Message) }
@@ -1562,7 +1719,7 @@ function Show-DiagnosticWindow {
     $btnCopy.Add_Click({
         try {
             [System.Windows.Forms.Clipboard]::SetText($txt.Text)
-            $lblDone.Text = '복사되었습니다. 아무 데나 Ctrl+V 로 붙여넣으세요.'
+            $lblDone.Text = '복사했습니다. 공유 전 개인 정보를 가리세요.'
         }
         catch { $lblDone.Text = '복사에 실패했습니다. 글자를 직접 선택해 복사해 주세요.' }
     })
@@ -1664,7 +1821,7 @@ function Show-MainWindow {
 
     $lblStatusSub = New-UiLabel -Parent $pnlStatus -X 10 -Y 23 -W 626 -H 17 -FontSize 8.5
 
-    $lblWillSet = New-UiLabel -Parent $g3 -Text '설정될 실행 옵션' -X 14 -Y 104 -W 648 -H 18
+    $lblWillSet = New-UiLabel -Parent $g3 -Text '도우미 실행 부분 (기존 게임 인수 제외)' -X 14 -Y 104 -W 648 -H 18
 
     $txtLaunch = New-Object System.Windows.Forms.TextBox
     $txtLaunch.Location   = New-Object System.Drawing.Point(14, 122)
@@ -1767,49 +1924,16 @@ function Show-MainWindow {
             return
         }
 
-        # 설정만 되어 있고 실제 파일이 없으면 게임이 아예 실행되지 않는다.
-        # 켜짐/꺼짐과 구분해서 따로 알려준다.
-        $hasFix   = ($current -match 'steamfix\.exe')
-        $exeReady = $false
-        if ($script:GameDir) {
-            $exePath  = Join-Path $script:GameDir $script:ExeName
-            $exeReady = (Test-Path $exePath) -and (Test-IsExecutable -Path $exePath)
-        }
-
-        # 도우미가 찾은 폴더가 아니라, 실행 옵션에 실제로 적힌 경로를 확인해야 한다.
-        # 스팀은 이 경로로 프로세스를 만들기 때문에, 여기가 어긋나면 게임이 시작되지 않는다.
-        $optionExe = Get-LaunchOptionExePath -Options $current
-        $optionExeOk = $true
-        if ($hasFix -and $optionExe) { $optionExeOk = (Test-Path -LiteralPath $optionExe) }
-
-        if ($hasFix -and -not $optionExeOk) {
-            & $setStatus '● 실행 불가 — 실행 옵션이 가리키는 파일이 없습니다' `
-                         ("스팀이 이 경로를 실행하려다 실패합니다: {0}" -f $optionExe) $badColor $badBack
-        }
-        elseif ($hasFix -and $exeReady) {
-            # 설정이 되어 있는데 기록 파일이 한 번도 안 생겼다면, 게임을 실행했는데도
-            # steamfix 가 돌지 못했다는 뜻일 수 있다. 백신이 조용히 막는 경우가 이렇다.
-            $logPath = Join-Path $script:GameDir 'steamfix.log'
-            if (Test-Path -LiteralPath $logPath) {
-                & $setStatus '● 설정됨 — 실행 기록이 있습니다' `
-                             '게임을 실행하면 D2SteamFix 를 거쳐 시작됩니다. 스팀 오버레이 기능은 꺼집니다.' $okColor $okBack
-            }
-            else {
-                & $setStatus '● 설정됨 — 아직 한 번도 실행된 적이 없습니다' `
-                             '게임 실행 후에도 로그가 없으면 [작동 안 될 때]에서 경로와 백신 차단 기록을 확인하세요.' $okColor $okBack
-            }
-        }
-        elseif ($hasFix) {
-            & $setStatus '● 실행 불가 — 설정은 되어 있는데 steamfix.exe 가 없습니다' `
-                         '이대로면 게임이 시작되지 않습니다. 2단계에서 파일을 넣거나 [설정 되돌리기]를 누르세요.' $badColor $badBack
-        }
-        elseif ($current -eq '') {
-            & $setStatus '○ 꺼짐 — 평소대로 실행됩니다' `
-                         'D2SteamFix 실행 옵션이 없습니다. 오버레이 권한 복구 여부는 확인하지 않았습니다.' $offFore $offBack
-        }
-        else {
-            & $setStatus '○ 꺼짐 — 평소대로 실행됩니다' `
-                         ('D2SteamFix 는 적용되어 있지 않습니다. 현재 실행 옵션: {0}' -f $current) $offFore $offBack
+        $state = Get-ConfiguredSteamFix $current
+        if ($state -and -not $state.ValidHeader) {
+            & $setStatus ('● 설정 확인 필요 — ' + $state.Message) $state.Exe $badColor $badBack
+        } elseif ($state) {
+            $logStatus = if ($state.HasLog) { '로그 있음' } else { '로그 없음' }
+            & $setStatus ("● 설정됨 — MZ 헤더 확인, $logStatus") $state.Exe $okColor $okBack
+        } elseif ($current) {
+            & $setStatus '○ 도우미 실행 옵션 없음' ('현재 실행 옵션: ' + $current) $offFore $offBack
+        } else {
+            & $setStatus '○ 도우미 실행 옵션 없음' '오버레이 권한 복구 여부는 확인하지 않았습니다.' $offFore $offBack
         }
     }
 
@@ -1829,7 +1953,7 @@ function Show-MainWindow {
         }
 
         $settings = Get-Settings
-        if ($settings -and $settings.PSObject.Properties['GameDir'] -and $settings.GameDir -and (Test-Path $settings.GameDir)) {
+        if ($settings -and $settings.PSObject.Properties['GameDir'] -and $settings.GameDir -and (Test-Path -PathType Container -LiteralPath $settings.GameDir)) {
             $script:GameDir = $settings.GameDir
         }
         elseif ($script:SteamPath) {
@@ -1847,34 +1971,12 @@ function Show-MainWindow {
 
         if ($script:GameDir) {
             $exePath = Join-Path $script:GameDir $script:ExeName
-            if (Test-Path $exePath) {
-                $size = [math]::Round((Get-Item $exePath).Length / 1KB, 1)
+            if (Test-Path -LiteralPath $exePath -PathType Leaf) {
+                $size = [math]::Round((Get-Item -LiteralPath $exePath).Length / 1KB, 1)
                 if (Test-IsExecutable -Path $exePath) {
-                    # 차단된 파일은 스팀이 실행하지 못한다. 파일은 멀쩡히 있어서
-                    # 눈으로는 구분이 안 되므로 여기서 잡아준다.
-                    if (Test-FileBlocked -Path $exePath) {
-                        $lblExe.Text = ('steamfix.exe    : 차단된 파일입니다 ({0} KB)' -f $size)
-                        $lblExe.ForeColor = $badColor
-                        & $writeLog 'steamfix.exe 가 차단된 상태입니다. 이대로면 게임 실행에 실패합니다.'
-                        $ask = "steamfix.exe 가 차단된 상태입니다.`n`n" +
-                               "인터넷에서 받은 파일에 윈도우가 붙이는 표시 때문입니다.`n" +
-                               "이 상태면 스팀이 실행하지 못해서 게임이 켜지지 않습니다.`n`n" +
-                               "지금 차단을 해제할까요?"
-                        if (Confirm-Action -Text $ask -Title '차단된 파일' -Icon 'Warning') {
-                            if (Unblock-DownloadedFile -Path $exePath) {
-                                & $writeLog '차단을 해제했습니다.'
-                                $lblExe.Text = ('steamfix.exe    : 준비 완료 ({0} KB, 차단 해제됨)' -f $size)
-                                $lblExe.ForeColor = $okColor
-                            }
-                            else {
-                                & $writeLog '차단 해제에 실패했습니다. 파일 우클릭 - 속성 - 차단 해제를 직접 해 주세요.'
-                            }
-                        }
-                    }
-                    else {
-                        $lblExe.Text = ('steamfix.exe    : 준비 완료 ({0} KB)' -f $size)
-                        $lblExe.ForeColor = $okColor
-                    }
+                    $marker = if (Test-DownloadMarker -Path $exePath) { ', 다운로드 출처 표시 있음' } else { '' }
+                    $lblExe.Text = ('steamfix.exe    : MZ 헤더 확인 ({0} KB{1})' -f $size, $marker)
+                    $lblExe.ForeColor = $okColor
                 }
                 else {
                     $lblExe.Text = ('steamfix.exe    : 실행 파일이 아닙니다 ({0} KB). 내려받다 실패한 것 같으니 다시 받아 주세요.' -f $size)
@@ -1898,10 +2000,10 @@ function Show-MainWindow {
         if ($script:GameDir -and -not (Test-GameFilesPresent -GameDir $script:GameDir)) {
             $lblWarn.Text = '※ 이 폴더에 destiny2.exe 가 없습니다. 게임이 다른 곳에 설치된 것 같습니다. [게임 폴더 직접 지정]을 눌러 주세요.'
             & $writeLog '주의: 찾은 폴더에 destiny2.exe 가 없습니다. 게임을 다른 라이브러리로 옮긴 흔적일 수 있습니다.'
-            & $writeLog '이 상태로 설정하면 게임이 실행되지 않습니다. [게임 폴더 직접 지정]으로 실제 위치를 알려주세요.'
+            & $writeLog '실행 옵션을 설정하기 전에 게임 위치를 확인하세요. [게임 폴더 직접 지정]으로 실제 위치를 알려주세요.'
         }
         elseif ($script:GameDir -and -not (Test-FolderWritable -Path $script:GameDir)) {
-            $lblWarn.Text = '※ 이 폴더에 쓰기 권한이 없습니다. steamfix 가 기록 파일을 만들지 못해 게임이 실행되지 않습니다.'
+            $lblWarn.Text = '※ 이 폴더에 쓰기 권한이 없습니다. steamfix 기록 파일을 만들 수 있는지 확인하세요.'
             & $writeLog '주의: 게임 폴더에 쓰기 권한이 없습니다.'
             & $writeLog 'steamfix 는 자기 옆에 steamfix.log 를 만들어야 하는데, 실패하면 시작하자마자 종료됩니다.'
             & $writeLog '폴더 속성 - 보안에서 사용자 계정에 "쓰기" 권한을 주면 해결됩니다.'
@@ -1930,9 +2032,12 @@ function Show-MainWindow {
 
     $btnDiag.Add_Click({
         try {
-            $report = Get-DiagnosticReport -SteamPath $script:SteamPath -GameDir $script:GameDir -Accounts $script:Accounts
+            $selected = & $getSelectedAccount
+            $fileDir = $null
+            $report = Get-DiagnosticReport -SteamPath $script:SteamPath -GameDir $script:GameDir -Accounts $script:Accounts `
+                -SelectedAccountId $selected.AccountId -FileCheckDir ([ref]$fileDir)
             & $writeLog ('진단 정보를 만들었습니다. ({0}자)' -f $report.Length)
-            Show-DiagnosticWindow -Report $report -Owner $form -GameDir $script:GameDir
+            Show-DiagnosticWindow -Report $report -Owner $form -GameDir $fileDir
         }
         catch {
             & $writeLog ('진단 정보 생성 실패: {0}' -f $_.Exception.Message)
@@ -1946,7 +2051,7 @@ function Show-MainWindow {
         if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
 
         $chosen = $dlg.SelectedPath
-        if (-not (Test-Path (Join-Path $chosen 'destiny2.exe'))) {
+        if (-not (Test-GameFilesPresent $chosen)) {
             $ask = "선택한 폴더에 destiny2.exe 가 없습니다.`n`n$chosen`n`n그래도 이 폴더를 사용할까요?"
             if (-not (Confirm-Action -Text $ask -Title '폴더 확인' -Icon 'Warning')) { return }
         }
@@ -2030,8 +2135,8 @@ function Show-MainWindow {
     })
 
     $openBackupDir = {
-        if (-not (Test-Path $script:StateDir)) { New-Item -ItemType Directory -Path $script:StateDir -Force | Out-Null }
-        $count = @(Get-ChildItem -Path $script:StateDir -Filter 'localconfig-*.vdf.bak' -File -ErrorAction SilentlyContinue).Count
+        [void][IO.Directory]::CreateDirectory($script:StateDir)
+        $count = @(Get-ChildItem -LiteralPath $script:StateDir -Filter 'localconfig-*.vdf.bak' -File -ErrorAction SilentlyContinue).Count
         & $writeLog ('백업 폴더: {0} (현재 {1}개)' -f $script:StateDir, $count)
         Start-Process (Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe') -ArgumentList ('"{0}"' -f $script:StateDir)
     }
@@ -2044,13 +2149,30 @@ function Show-MainWindow {
             Show-Note '먼저 게임 폴더를 확인해 주세요.'
             return
         }
-        [System.Windows.Forms.Clipboard]::SetText($txtLaunch.Text)
+        try {
+            $acc = & $getSelectedAccount
+            if (-not $acc) {
+                $prefix = (New-LaunchString $script:GameDir) + ' '
+                $question = "계정 설정을 읽을 수 없어 앞에 넣을 부분만 복사합니다. Steam의 기존 실행 옵션을 확인하세요." +
+                    [Environment]::NewLine + "빈 칸 또는 일반 게임 인수만 있으면 기존 내용을 유지하고 맨 앞에 붙여넣으세요. %command%나 기존 실행 파일 호출이 있으면 붙여넣지 마세요. 복사할까요?"
+                if (Confirm-Action -Text $question -Title '수동 복사') { [System.Windows.Forms.Clipboard]::SetText($prefix) }
+                return
+            }
+            $text = (Read-LocalConfig $acc.LocalConfig).Text
+            $existing = Get-LaunchOptions -Text $text
+            if ($null -eq $existing) { throw 'Steam 계정의 실행 옵션을 읽을 수 없습니다.' }
+            $copy = Merge-LaunchOptions -Existing $existing -SteamFixPart (New-LaunchString $script:GameDir)
+            [System.Windows.Forms.Clipboard]::SetText($copy)
+        } catch {
+            Show-Failure -Text '실행 옵션을 복사하지 않았습니다.' -Detail $_.Exception.Message
+            return
+        }
         & $writeLog '실행 옵션을 클립보드에 복사했습니다.'
         Show-Note ("복사했습니다. 아래 순서로 붙여넣어 주세요.`n`n" +
             "1. Steam 라이브러리에서 Destiny 2 를 우클릭`n" +
             "2. [속성] → [일반] 탭`n" +
-            "3. [실행 옵션] 칸에 Ctrl+V 로 붙여넣기`n" +
-            "4. 창을 닫으면 저장됩니다") -Title '붙여넣는 방법'
+            "3. Steam에 보이는 값이 아래 기존 값과 같을 때만 붙여넣기`n" +
+            "4. 창을 닫으면 저장됩니다. 수동 변경은 백업되지 않습니다.`n`n기존 값: <$existing>`n복사한 값: $copy") -Title '붙여넣는 방법'
     })
 
     $btnApply.Add_Click({
@@ -2065,7 +2187,7 @@ function Show-MainWindow {
         }
 
         $exePath = Join-Path $script:GameDir $script:ExeName
-        if (-not (Test-Path $exePath)) {
+        if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
             $ask = "게임 폴더에 steamfix.exe 가 아직 없습니다.`n실행 옵션만 먼저 설정할까요?`n`n(나중에 파일을 넣으면 그대로 동작합니다)"
             if (-not (Confirm-Action -Text $ask -Title '확인' -Icon 'Warning')) { return }
         }
@@ -2073,13 +2195,13 @@ function Show-MainWindow {
         if (-not (& $ensureSteamClosed)) { return }
 
         try {
-            $text = [IO.File]::ReadAllText($acc.LocalConfig)
+            $text = (Read-LocalConfig $acc.LocalConfig).Text
             $existing = Get-LaunchOptions -Text $text
             if ($null -eq $existing) { throw 'localconfig.vdf 구조를 읽지 못했습니다.' }
 
-            $newValue = Merge-LaunchOptions -Existing $existing -SteamFixPart $txtLaunch.Text
+            $newValue = Merge-LaunchOptions -Existing $existing -SteamFixPart (New-LaunchString $script:GameDir)
 
-            if ($existing -and ($existing -notmatch 'steamfix\.exe')) {
+            if ($existing -and (-not (Get-SteamFixWrapper $existing))) {
                 $ask = "이미 실행 옵션이 설정되어 있습니다.`n`n변경 전:`n$existing`n`n변경 후:`n$newValue`n`n이대로 진행할까요?"
                 if (-not (Confirm-Action -Text $ask -Title '기존 실행 옵션 확인')) { & $writeLog '취소했습니다.'; return }
             }
@@ -2118,6 +2240,7 @@ function Show-MainWindow {
         # 괜히 Steam부터 종료시켜 놓고 "바꿀 게 없다"고 하면 헛수고가 된다.
         try {
             $existing = Get-LaunchOptions -LocalConfigPath $acc.LocalConfig
+            if ($null -eq $existing) { throw 'Steam 계정의 실행 옵션을 읽을 수 없습니다.' }
         }
         catch {
             & $writeLog ('오류: {0}' -f $_.Exception.Message)
@@ -2150,8 +2273,9 @@ function Show-MainWindow {
         try {
             # Steam 은 종료하면서 localconfig.vdf 를 다시 쓴다. 위에서 읽어둔 값은
             # 이미 낡았을 수 있으므로, 실제로 고치기 직전에 다시 읽는다.
-            $text = [IO.File]::ReadAllText($acc.LocalConfig)
+            $text = (Read-LocalConfig $acc.LocalConfig).Text
             $existing = Get-LaunchOptions -Text $text
+            if ($null -eq $existing) { throw 'Steam 계정의 실행 옵션을 읽을 수 없습니다.' }
             $recovery = @(Get-RecoveryFiles -GameDir $script:GameDir -Options $existing)
             if ($recovery.Count -gt 0) {
                 Show-Note ("권한 복구 파일이 남아 있어 설정 제거를 멈췄습니다.`n`n" +
