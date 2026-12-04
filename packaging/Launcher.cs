@@ -13,13 +13,26 @@ internal static class Launcher
         bool selfTest = args.Length == 1 && String.Equals(args[0], "-SelfTest", StringComparison.OrdinalIgnoreCase);
         try
         {
-            if (args.Length == 1 && args[0] == "-Guide")
+            if (args.Length == 1 && String.Equals(args[0], "-Guide", StringComparison.OrdinalIgnoreCase))
             {
+                Application.EnableVisualStyles();
                 using (var reader = new StreamReader(Resource("guide"), Encoding.UTF8))
                 using (var form = new Form { Text = "D2SteamFix 사용법", Width = 740, Height = 600 })
                 {
-                    form.Controls.Add(new TextBox { Multiline = true, ReadOnly = true, Dock = DockStyle.Fill,
-                        ScrollBars = ScrollBars.Vertical, Text = reader.ReadToEnd() });
+                    var box = new TextBox
+                    {
+                        Multiline = true,
+                        ReadOnly = true,
+                        Dock = DockStyle.Fill,
+                        ScrollBars = ScrollBars.Vertical,
+                        Text = reader.ReadToEnd()
+                    };
+                    form.Controls.Add(box);
+                    form.Shown += delegate
+                    {
+                        box.SelectionStart = 0;
+                        box.SelectionLength = 0;
+                    };
                     Application.Run(form);
                 }
                 return 0;
@@ -27,7 +40,7 @@ internal static class Launcher
             if (args.Length != 0 && !selfTest) return 2;
             string system = Environment.GetFolderPath(Environment.SpecialFolder.System);
             string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "D2SteamFixHelper", "run-" + Guid.NewGuid().ToString("N"));
+                "D2SteamFixHelper", "runtime", "run-" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(dir);
             string script = Path.Combine(dir, "D2SteamFixHelper.ps1");
             try
@@ -48,13 +61,19 @@ internal static class Launcher
             }
             finally
             {
-                File.Delete(script);
-                Directory.Delete(dir);
+                try
+                {
+                    if (Directory.Exists(dir)) Directory.Delete(dir, true);
+                }
+                catch
+                {
+                }
             }
         }
         catch (Exception error)
         {
-            if (!selfTest) MessageBox.Show(error.Message, "D2SteamFix 설치 도우미", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (selfTest) Console.Error.WriteLine(error.Message);
+            else MessageBox.Show(error.Message, "D2SteamFix 설치 도우미", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
     }
