@@ -1,0 +1,254 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.4). Leave empty when dispatching from a tag ref.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Verify, and Publish GitHub Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Resolve and validate release tag and version
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $rawTag = if ($null -eq $env:INPUT_TAG) { '' } else { [string]$env:INPUT_TAG }
+            if ($rawTag.Length -gt 0) {
+              if ($rawTag -ne $rawTag.Trim()) {
+                throw "Release tag input must not contain leading or trailing whitespace: '$rawTag'"
+              }
+              $tag = $rawTag
+            }
+            else {
+              if ($env:GITHUB_REF_TYPE -ne 'tag') {
+                throw "workflow_dispatch without 'tag' input requires a tag ref (got ref_type='$($env:GITHUB_REF_TYPE)', ref_name='$($env:REF_NAME)')."
+              }
+              $tag = [string]$env:REF_NAME
+            }
+          }
+          else {
+            if ($env:GITHUB_REF_TYPE -ne 'tag') {
+              throw "Release workflow requires a tag ref (got ref_type='$($env:GITHUB_REF_TYPE)', ref_name='$($env:REF_NAME)')."
+            }
+            $tag = [string]$env:REF_NAME
+          }
+
+          if ($tag -ne $tag.Trim() -or $tag -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$') {
+            throw "Invalid release tag '$tag'. Expected v<major>.<minor>.<patch>[.<revision>] without leading zeros or whitespace (e.g. v1.0.4)."
+          }
+
+          $rev = if ($Matches[4]) { $Matches[4] } else { '0' }
+          foreach ($token in @($Matches[1], $Matches[2], $Matches[3], $rev)) {
+            $parsed = 0
+            if (-not [int]::TryParse($token, [ref]$parsed) -or $parsed -lt 0 -or $parsed -gt 65534) {
+              throw "Release tag version segment out of range (0..65534): '$tag'"
+            }
+          }
+
+          $version = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$rev"
+          $checkoutRef = "refs/tags/$tag"
+
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "checkout_ref=$checkoutRef" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Resolved release tag '$tag' -> version '$version' (checkout_ref='$checkoutRef')"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Run verification suite and build release artifacts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $env:RUNNER_TEMP 'd2steamfix-release-build'
+          if (Test-Path -LiteralPath $outDir) {
+            Remove-Item -LiteralPath $outDir -Recurse -Force
+          }
+          powershell -NoProfile -ExecutionPolicy Bypass -File packaging\Verify.ps1 -OutputDirectory $outDir -Version $env:RELEASE_VERSION
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+
+      - name: Verify existing release or publish new GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $outDir = Join-Path $env:RUNNER_TEMP 'd2steamfix-release-build'
+          $exePath = Join-Path $outDir 'D2SteamFixHelper.exe'
+          $builtZipPath = Join-Path $outDir 'D2SteamFix 설치도우미.zip'
+          $zipPath = Join-Path $outDir 'D2SteamFix.zip'
+
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "Built EXE not found: $exePath"
+          }
+          if (-not (Test-Path -LiteralPath $builtZipPath -PathType Leaf)) {
+            throw "Built ZIP not found: $builtZipPath"
+          }
+          Copy-Item -LiteralPath $builtZipPath -Destination $zipPath -Force
+
+          $exeSha = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToUpperInvariant()
+          $zipSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
+
+          $apiBase = if ([string]::IsNullOrWhiteSpace($env:GITHUB_API_URL)) { 'https://api.github.com' } else { $env:GITHUB_API_URL.TrimEnd('/') }
+          $encodedTag = [Uri]::EscapeDataString($env:RELEASE_TAG)
+          $releaseUrl = "$apiBase/repos/$env:GH_REPO/releases/tags/$encodedTag"
+
+          if (-not ('System.Net.Http.HttpClient' -as [type])) {
+            Add-Type -AssemblyName System.Net.Http
+          }
+          $client = [System.Net.Http.HttpClient]::new()
+          try {
+            $client.DefaultRequestHeaders.Add('Authorization', "Bearer $env:GH_TOKEN")
+            $client.DefaultRequestHeaders.Add('Accept', 'application/vnd.github+json')
+            $client.DefaultRequestHeaders.Add('X-GitHub-Api-Version', '2022-11-28')
+            $client.DefaultRequestHeaders.Add('User-Agent', 'D2SteamFix-Release-Workflow')
+
+            $response = $client.GetAsync($releaseUrl).GetAwaiter().GetResult()
+            $statusCode = [int]$response.StatusCode
+            $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+
+            if ($statusCode -eq 404) {
+              # GET /releases/tags/{tag} returns 404 for draft releases; scan /releases to catch drafts.
+              $page = 1
+              while ($true) {
+                $listUrl = "$apiBase/repos/$env:GH_REPO/releases?per_page=100&page=$page"
+                $listResp = $client.GetAsync($listUrl).GetAwaiter().GetResult()
+                $listStatus = [int]$listResp.StatusCode
+                $listBody = $listResp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                if ($listStatus -ne 200) {
+                  throw "GitHub Releases API returned HTTP $listStatus while listing releases (page $page): $listBody"
+                }
+                $pageItems = @($listBody | ConvertFrom-Json)
+                foreach ($item in $pageItems) {
+                  if ($item.tag_name -eq $env:RELEASE_TAG) {
+                    if ($item.draft -eq $true) {
+                      throw "Existing GitHub Release '$($env:RELEASE_TAG)' is in draft state (id=$($item.id))."
+                    }
+                    $statusCode = 200
+                    $body = ($item | ConvertTo-Json -Depth 10)
+                    break
+                  }
+                }
+                if ($statusCode -eq 200 -or $pageItems.Count -lt 100) {
+                  break
+                }
+                $page++
+              }
+            }
+          }
+          finally {
+            $client.Dispose()
+          }
+
+          if ($statusCode -eq 200) {
+            $release = $body | ConvertFrom-Json
+            if ($release.draft -eq $true) {
+              throw "Existing GitHub Release '$($env:RELEASE_TAG)' is in draft state."
+            }
+
+            $releaseBody = if ($null -eq $release.body) { '' } else { [string]$release.body }
+            $requiredAssets = @('D2SteamFixHelper.exe', 'D2SteamFix.zip')
+            $summaryLines = [System.Collections.Generic.List[string]]::new()
+            $summaryLines.Add("## 기존 GitHub 릴리스 확인 ($($env:RELEASE_TAG))")
+            $summaryLines.Add('')
+            $summaryLines.Add('| 원격 에셋 | 크기(bytes) | 원격 SHA-256 |')
+            $summaryLines.Add('| --- | --- | --- |')
+
+            foreach ($assetName in $requiredAssets) {
+              $asset = @($release.assets) | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+              if ($null -eq $asset) {
+                throw "Existing GitHub Release '$($env:RELEASE_TAG)' is missing required asset '$assetName'."
+              }
+              if ($asset.state -ne 'uploaded') {
+                throw "Existing asset '$assetName' is not in uploaded state (state='$($asset.state)')."
+              }
+              if ([long]$asset.size -le 0) {
+                throw "Existing asset '$assetName' has invalid size ($($asset.size))."
+              }
+              $rawDigest = if ($null -eq $asset.digest) { '' } else { [string]$asset.digest }
+              if ($rawDigest -notmatch '^sha256:([0-9a-fA-F]{64})$') {
+                throw "Existing asset '$assetName' is missing a valid sha256 digest (digest='$rawDigest')."
+              }
+              $remoteSha = $Matches[1].ToUpperInvariant()
+
+              $escapedName = [regex]::Escape($assetName)
+              $bodyPattern = '(?m)^\s*-\s+`?' + $escapedName + '`?\s*—\s*`?([0-9A-Fa-f]{64})`?\s*$'
+              $bodyMatches = [regex]::Matches($releaseBody, $bodyPattern)
+              if ($bodyMatches.Count -ne 1) {
+                throw "Existing release body must contain exactly one '- $assetName — <SHA256>' line (found $($bodyMatches.Count))."
+              }
+              $bodySha = $bodyMatches[0].Groups[1].Value.ToUpperInvariant()
+              if ($bodySha -ne $remoteSha) {
+                throw "Release body SHA-256 mismatch for '$assetName': body=$bodySha vs remote=$remoteSha"
+              }
+
+              if ($assetName -eq 'D2SteamFix.zip' -and $remoteSha -ne $zipSha) {
+                throw "Remote D2SteamFix.zip SHA-256 ($remoteSha) does not match locally built deterministic ZIP SHA-256 ($zipSha)."
+              }
+
+              Write-Host "Remote asset verified: $assetName | state=$($asset.state) | size=$($asset.size) | sha256=$remoteSha"
+              $summaryLines.Add("| ``$assetName`` | $($asset.size) | ``$remoteSha`` |")
+            }
+
+            if ($env:GITHUB_STEP_SUMMARY) {
+              Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($summaryLines -join "`n") -Encoding UTF8
+            }
+            Write-Host "Existing GitHub Release '$($env:RELEASE_TAG)' verified with all required assets and hashes. Skipping creation."
+            exit 0
+          }
+          elseif ($statusCode -ne 404) {
+            throw "GitHub Releases API returned HTTP $statusCode while querying '$($env:RELEASE_TAG)': $body"
+          }
+
+          Write-Host "D2SteamFixHelper.exe SHA-256: $exeSha"
+          Write-Host "D2SteamFix.zip       SHA-256: $zipSha"
+
+          $notes = @(
+            '## 배포 파일 SHA-256'
+            ''
+            "- D2SteamFixHelper.exe — $exeSha"
+            "- D2SteamFix.zip — $zipSha"
+          ) -join "`n"
+          $notesPath = Join-Path $outDir 'release-notes.md'
+          [IO.File]::WriteAllText($notesPath, $notes, [Text.UTF8Encoding]::new($false))
+
+          if ($env:GITHUB_STEP_SUMMARY) {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $notes -Encoding UTF8
+          }
+
+          & gh release create $env:RELEASE_TAG $exePath $zipPath --title $env:RELEASE_TAG --notes-file $notesPath --verify-tag
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }

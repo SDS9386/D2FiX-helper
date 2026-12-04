@@ -6,10 +6,10 @@ Windows에서 Destiny 2에 D2SteamFix를 적용할 때 사용하는 한국어 �
 
 | 배포본 | 실행 방법 |
 | --- | --- |
-| [EXE 다운로드](https://github.com/SDS9386/D2FiX-helper/releases/latest/download/D2SteamFixHelper.exe) | `D2SteamFixHelper.exe`를 두 번 누릅니다. 내장 사용법은 `D2SteamFixHelper.exe -Guide`로 열 수 있습니다. |
+| [EXE 다운로드](https://github.com/SDS9386/D2FiX-helper/releases/latest/download/D2SteamFixHelper.exe) | `D2SteamFixHelper.exe`를 두 번 누릅니다. 사용법은 창 안의 `[사용법 보기]`나 `D2SteamFixHelper.exe -Guide`로 열 수 있습니다. |
 | [BAT 포함 ZIP 다운로드](https://github.com/SDS9386/D2FiX-helper/releases/latest/download/D2SteamFix.zip) | 압축을 모두 풀고 폴더 안의 `D2SteamFix 설치도우미.bat`를 두 번 누릅니다. 같은 폴더에 사용법과 PowerShell 스크립트가 들어 있습니다. |
 
-EXE는 코드 서명이 없어 Windows에서 ‘알 수 없는 게시자’ 또는 SmartScreen의 ‘Windows의 PC 보호’ 경고가 표시될 수 있습니다. 두 배포본의 SHA-256 값은 릴리스 설명에서 확인할 수 있습니다. [최신 릴리스](https://github.com/SDS9386/D2FiX-helper/releases/latest)
+단일 EXE는 실행할 때 `%LOCALAPPDATA%\D2SteamFixHelper\runtime\run-<GUID>`에 스크립트와 사용법을 임시 추출해 실행한 뒤 종료 시 정리하며, 비정상 종료로 남은 오래된 임시 폴더도 다음 실행 시 정리합니다. EXE는 코드 서명이 없어 Windows에서 ‘알 수 없는 게시자’ 또는 SmartScreen의 ‘Windows의 PC 보호’ 경고가 표시될 수 있습니다. 두 배포본의 SHA-256 값은 릴리스 설명에서 확인할 수 있습니다. [최신 릴리스](https://github.com/SDS9386/D2FiX-helper/releases/latest)
 
 ## 도우미 창에서 하는 일
 
@@ -70,17 +70,19 @@ EXE는 코드 서명이 없어 Windows에서 ‘알 수 없는 게시자’ 또�
 
 | 경로 | 내용 |
 | --- | --- |
+| [D2SteamFix 설치도우미.zip](D2SteamFix%20설치도우미.zip) | 압축을 풀어 바로 실행할 수 있는 BAT·스크립트·사용법 배포 ZIP |
 | [src/](src) | PowerShell 도우미, BAT 실행 파일, 사용법 |
 | [packaging/](packaging) | EXE 실행기 소스와 EXE·ZIP 빌드 스크립트 |
+| [.github/workflows/](.github/workflows) | Windows 자동 검증(CI) 및 릴리스 워크플로 |
 | [개발 메모](src/개발.md) | 빌드 방법, 자체 검사, VDF 파서 설명 |
 
 ## 권한 복구와 설정 제거 (원본 v1.1.0 기준)
 
-게임을 정상 종료한 뒤 설정을 되돌리세요. 도우미는 탐지한 게임 폴더와
-실행 옵션에 적힌 폴더에서 steamfix.dat 및 .tmp/.old 복구 파일을 확인합니다.
+게임을 정상 종료하고 작업 관리자 등에서 `destiny2.exe`와 `steamfix.exe`가 실행 중이지 않은지 확인한 뒤 설정을 되돌리세요. 도우미는 탐지한 게임 폴더와
+실행 옵션에 적힌 폴더에서 `steamfix.dat` 및 `.tmp`/`.old` 복구 파일을 확인합니다.
 실행 옵션이 비어 있어도 확인을 진행합니다.
 파일이 남아 있으면 복구 방법을 안내하고 실행 옵션 제거를 멈춥니다. 복구 파일은 직접 삭제하지 마세요.
-게임을 종료해도 남아 있다면 최신 steamfix.exe 를 직접 열어 복구 창을 확인하세요.
+게임을 종료해도 남아 있다면 **파일 탐색기에서 복구 파일이 있는 폴더로 이동한 뒤** 최신 `steamfix.exe`를 직접 실행해 복구 창을 확인하세요 (`Win+R`이나 다른 작업 폴더에서 경로를 지정해 실행하면 현재 작업 폴더에 `steamfix.log`를 쓰려다 권한 오류가 날 수 있습니다).
 승인하면 Steam과 게임을 종료하고 오버레이 파일을 다시 받으며, 필요시 Windows
 권한 승인을 요청합니다. 복구 검증이 끝난 후 다시 도우미에서 설정을 되돌리세요.
 도우미는 복구를 자동 실행하거나 복구 프로세스를 강제 종료하지 않습니다.
