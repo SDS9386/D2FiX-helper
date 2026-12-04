@@ -330,18 +330,21 @@ function Get-Destiny2Path {
         }
         # 매니페스트가 없어도 기본 폴더명으로 한 번 더 확인한다.
         $common = [IO.Path]::GetFullPath((Join-Path $lib 'steamapps\common'))
-        $full = Join-Path $common $script:GameName
+        $defaultDir = Join-Path $common $script:GameName
+        $candidates = @()
         try {
             if (-not [string]::IsNullOrWhiteSpace($installDir) -and -not [IO.Path]::IsPathRooted($installDir)) {
                 $commonTrim = $common.TrimEnd('\', '/')
                 $candidate = [IO.Path]::GetFullPath([IO.Path]::Combine($commonTrim, $installDir)).TrimEnd('\', '/')
-                if ($candidate.StartsWith($commonTrim + '\', 'OrdinalIgnoreCase')) { $full = $candidate }
+                if ($candidate.StartsWith($commonTrim + '\', 'OrdinalIgnoreCase')) { $candidates += $candidate }
             }
         } catch { }
-        if (-not (Test-Path -LiteralPath $full -PathType Container)) { continue }
-
-        if (Test-GameFilesPresent $full) { $withGame += $full }
-        else { $folderOnly += $full }
+        if ($candidates -notcontains $defaultDir) { $candidates += $defaultDir }
+        foreach ($full in $candidates) {
+            if (-not (Test-Path -LiteralPath $full -PathType Container)) { continue }
+            if (Test-GameFilesPresent $full) { $withGame += $full }
+            else { $folderOnly += $full }
+        }
     }
 
     if ($withGame.Count   -gt 0) { return (Get-CanonicalPath -Path $withGame[0]) }
@@ -438,7 +441,11 @@ function Get-SteamAccounts {
     foreach ($dir in (Get-ChildItem -LiteralPath $userdata -Directory -ErrorAction SilentlyContinue)) {
         if ($dir.Name -eq '0' -or $dir.Name -notmatch '^[0-9]+$') { continue }
         $localConfig = Join-Path $dir.FullName 'config\localconfig.vdf'
-        if (-not (Test-Path -LiteralPath $localConfig -PathType Leaf)) { continue }
+        try {
+            $configFile = Get-Item -LiteralPath $localConfig -Force -ErrorAction Stop
+            if ($configFile.PSIsContainer) { continue }
+            $lastWrite = $configFile.LastWriteTime
+        } catch { continue }
 
         $label = $names[$dir.Name]
         if (-not $label) { $label = "계정 $($dir.Name)" }
@@ -456,7 +463,7 @@ function Get-SteamAccounts {
             Label        = $label
             LocalConfig  = $localConfig
             IsMostRecent = $false
-            LastWrite    = (Get-Item -LiteralPath $localConfig).LastWriteTime
+            LastWrite    = $lastWrite
         }
     }
 
@@ -1101,9 +1108,15 @@ function Save-Settings {
 
 function Invoke-SelfTest {
     $testTempRoot = [IO.Path]::GetFullPath($env:TEMP)
+    function Test-EmptyString {
+        param($Value)
+        return ($Value -is [string] -and $Value.Length -eq 0)
+    }
+
     function Assert-Equal {
         param($Expected, $Actual, [string]$Name)
-        if ([string]$Expected -eq [string]$Actual) {
+        $equal = if (Test-EmptyString $Expected) { Test-EmptyString $Actual } else { [string]$Expected -eq [string]$Actual }
+        if ($equal) {
             Write-Host ("  [OK]   {0}" -f $Name) -ForegroundColor Green
             $script:tPass++
         }
@@ -1115,8 +1128,7 @@ function Invoke-SelfTest {
         }
     }
 
-    # Assert-Equal 은 문자열로 견주므로 $null 과 빈 문자열을 갈라내지 못한다.
-    # 이 둘의 차이가 실제로 동작을 갈라놓는 곳이 있어 전용 단정문을 따로 둔다.
+    # 판독 불가와 빈 옵션을 구분한다.
     function Assert-Null {
         param($Actual, [string]$Name)
         if ($null -eq $Actual) {
@@ -1140,6 +1152,8 @@ function Invoke-SelfTest {
 
     $script:tPass = 0
     $script:tFail = 0
+    Assert-Equal $false (Test-EmptyString $null) '판독 실패는 빈 문자열 단정에서 거부'
+    Assert-Equal $true (Test-EmptyString '') '길이가 0인 실제 문자열만 빈 옵션으로 인정'
 
     Write-Host "`n== VDF 문자열 이스케이프 ==" -ForegroundColor Cyan
     Assert-Equal '"\"C:\\Games\\steamfix.exe\" %command%"' `
@@ -1296,6 +1310,8 @@ function Invoke-SelfTest {
     $outside = [IO.Directory]::CreateDirectory((Join-Path $newLib 'steamapps\outside')).FullName
     [IO.File]::WriteAllText((Join-Path $outside 'destiny2.exe'), 'fixture')
     $newManifest = Join-Path $newLib 'steamapps\appmanifest_1085660.acf'
+    [IO.File]::WriteAllText($newManifest, '"AppState" { "installdir" "previous-name" }')
+    Assert-Equal (Join-Path $newLib 'steamapps\common\Destiny 2') (Get-Destiny2Path $newLib) '매니페스트 경로가 사라져도 같은 라이브러리의 게임 탐지'
     foreach ($unsafe in @('..\outside', $outside, '.\', './', 'foo\..\', '   ')) {
         [IO.File]::WriteAllText($newManifest, ('"AppState" { "installdir" ' + (ConvertTo-VdfString $unsafe) + ' }'))
         Assert-Equal (Join-Path $newLib 'steamapps\common\Destiny 2') (Get-Destiny2Path $newLib) "범위 밖 installdir 기본 경로 복구: $unsafe"
@@ -1516,7 +1532,13 @@ function Invoke-SelfTest {
     [System.IO.File]::WriteAllText((Join-Path $accRoot 'config\loginusers.vdf'), $loginUsers,
                                    (New-Object System.Text.UTF8Encoding($false)))
 
-    $accList = @(Get-SteamAccounts -SteamPath $accRoot)
+    $hiddenConfig = Join-Path $accRoot 'userdata\44444444\config\localconfig.vdf'
+    $attributes = [IO.File]::GetAttributes($hiddenConfig)
+    try {
+        [IO.File]::SetAttributes($hiddenConfig, ($attributes -bor [IO.FileAttributes]::Hidden))
+        $accList = @(Get-SteamAccounts -SteamPath $accRoot)
+    } finally { [IO.File]::SetAttributes($hiddenConfig, $attributes) }
+    Assert-Equal $true ($accList.LocalConfig -contains $hiddenConfig) '읽을 수 있는 숨김 localconfig 계정 인식'
     Assert-Equal 3 $accList.Count '계정 0 번과 config 없는 폴더는 제외'
     Assert-Equal '22222222' $accList[0].AccountId 'AutoLogin 계정을 맨 앞에'
     Assert-Equal '가디언'   $accList[0].Label     'PersonaName 을 이름으로'
@@ -1960,43 +1982,22 @@ function Invoke-SelfTest {
             $probe  = '"D:\게임 폴더\Destiny 2\steamfix.exe" %command%'
             $mod    = Set-LaunchOptionsText -Text $orig -NewValue $probe
 
-            # 앞뒤로 동일한 구간을 걷어내서, 바뀐 부분이 정말 한 군데뿐인지 본다.
-            $p = 0
-            while ($p -lt $orig.Length -and $p -lt $mod.Length -and $orig[$p] -eq $mod[$p]) { $p++ }
-            $s = 0
-            while ($s -lt ($orig.Length - $p) -and $s -lt ($mod.Length - $p) -and
-                   $orig[$orig.Length - 1 - $s] -eq $mod[$mod.Length - 1 - $s]) { $s++ }
-
-            $touchedInOriginal = $orig.Length - $p - $s
-            $newRegion         = $mod.Substring($p, $mod.Length - $p - $s)
-
-            Write-Host ("  원본 {0:N0}자 중 {1}자 교체, 새 구간 {2}자" -f $orig.Length, $touchedInOriginal, $newRegion.Length)
-            Assert-Equal $true ($touchedInOriginal -lt 200) '원본에서 건드린 구간이 한 군데뿐'
-
-            # 이미 실행 옵션이 있으면 값만 교체하고, 없으면 키를 새로 넣는다.
-            # 두 경로는 결과가 다르므로 각각에 맞게 검사한다.
-            $hadKey  = $false
-            $appsBlk = Find-VdfBlock -Text $orig -Path @('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps')
-            if ($appsBlk) {
-                foreach ($e in (Get-VdfEntries -Text $orig -Start $appsBlk.ContentStart -End $appsBlk.ContentEnd)) {
-                    if ($e.Kind -ne 'block' -or $e.Key -ne $script:AppId) { continue }
-                    foreach ($c in (Get-VdfEntries -Text $orig -Start $e.ContentStart -End $e.ContentEnd)) {
-                        if ($c.Kind -eq 'value' -and [string]::Equals($c.Key, 'LaunchOptions', 'OrdinalIgnoreCase')) { $hadKey = $true }
-                    }
-                }
-            }
-
-            $origKeys = [regex]::Matches($orig, '"LaunchOptions"').Count
-            $modKeys  = [regex]::Matches($mod,  '"LaunchOptions"').Count
-
-            if ($hadKey) {
-                Write-Host '  (이 계정에는 실행 옵션이 이미 있어 값 교체 경로를 검사합니다)'
-                Assert-Equal $origKeys $modKeys 'LaunchOptions 키 개수 유지(값만 교체)'
+            $appsPath = @('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps')
+            $apps = Find-VdfBlock $orig $appsPath
+            $app = Find-VdfBlock $orig @($script:AppId) $apps.ContentStart $apps.ContentEnd
+            $entry = if ($app) { Get-LaunchEntry $orig $app }
+            if ($entry) {
+                $updatedApp = Find-VdfBlock $mod ($appsPath + $script:AppId)
+                $updatedEntry = Get-LaunchEntry $mod $updatedApp
+                $prefixUnchanged = [string]::Equals($orig.Substring(0, $entry.ValueStart), $mod.Substring(0, $updatedEntry.ValueStart), 'Ordinal')
+                $suffixUnchanged = [string]::Equals($orig.Substring($entry.ValueEnd), $mod.Substring($updatedEntry.ValueEnd), 'Ordinal')
+                Assert-Equal $true ($prefixUnchanged -and $suffixUnchanged) '옵션 값 앞뒤의 원문 전체 보존'
             }
             else {
-                Write-Host '  (이 계정에는 실행 옵션이 없어 키 삽입 경로를 검사합니다)'
-                Assert-Equal ($origKeys + 1) $modKeys 'LaunchOptions 키 1개만 추가'
-                Assert-Equal $true ($newRegion -match 'LaunchOptions') '삽입 구간이 LaunchOptions'
+                $offset = if ($app) { $app.ContentStart } else { $apps.ContentStart }
+                $insertLength = $mod.Length - $orig.Length
+                $intact = $insertLength -gt 0 -and [string]::Equals($orig, $mod.Remove($offset, $insertLength), 'Ordinal')
+                Assert-Equal $true $intact '앱 또는 옵션 삽입 구간 밖의 원문 전체 보존'
             }
 
             $tmpReal = Join-Path $testTempRoot ('d2sfh-real-{0}.vdf' -f ([guid]::NewGuid().ToString('N')))
@@ -2014,12 +2015,16 @@ function Invoke-SelfTest {
             # Steam 이 쓴 것까지 우리 잘못으로 잡히므로(실제로 그렇게 실패한 적이 있다),
             # 파일이 바뀐 경우에는 '우리 검사용 값이 들어가지 않았는지'로 확인한다.
             $sourceNow = [System.IO.File]::ReadAllText($source)
-            if ($sourceNow -eq $orig) {
+            if ([string]::Equals($sourceNow, $orig, 'Ordinal')) {
                 Assert-Equal $orig $sourceNow '원본 파일은 그대로 유지'
             }
             else {
                 Write-Host '  (검사 중 Steam 이 localconfig.vdf 를 다시 썼습니다. 내용 비교 대신 값 확인으로 넘어갑니다)' -ForegroundColor Yellow
-                Assert-Equal $false ($sourceNow -match [regex]::Escape($probe)) '원본에 검사용 값이 들어가지 않음'
+                $sourceOptions = try { Get-LaunchOptions -Text $sourceNow } catch { $null }
+                Assert-Equal $true ($null -ne $sourceOptions) '변경된 원본 VDF 실행 옵션 판독'
+                if ($null -ne $sourceOptions) {
+                    Assert-Equal $false ([string]::Equals($sourceOptions, $probe, 'Ordinal')) '원본에 검사용 값이 들어가지 않음'
+                }
             }
         }
     }
