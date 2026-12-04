@@ -665,12 +665,14 @@ function Save-LocalConfig {
     param([string]$Path, [string]$Text, [ValidatePattern('^[0-9]+$')][string]$AccountId,
           [Parameter(Mandatory)][string]$ExpectedText, [byte[]]$ExpectedBytes)
 
+    $Path = [IO.Path]::GetFullPath($Path)
+    $dir = [IO.Path]::GetDirectoryName($Path)
     $id = [guid]::NewGuid().ToString('N')
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $backup = Join-Path $script:StateDir ("localconfig-$AccountId-$stamp-$id.vdf.bak")
-    $temp = Join-Path ([IO.Path]::GetDirectoryName($Path)) ("localconfig-$id.tmp")
+    $temp = Join-Path $dir ("localconfig-$id.tmp")
     # 교체와 동시에 그 순간의 원본을 같은 볼륨에 보관한다.
-    $displaced = Join-Path ([IO.Path]::GetDirectoryName($Path)) ("localconfig-$AccountId-$id.recovery")
+    $displaced = Join-Path $dir ("localconfig-$AccountId-$id.recovery")
     $pending = "$backup.pending"
     $guard = [IO.File]::Open($Path, 'Open', 'Read', ([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
     try {
@@ -1098,6 +1100,7 @@ function Save-Settings {
 # ---------------------------------------------------------------------------
 
 function Invoke-SelfTest {
+    $testTempRoot = [IO.Path]::GetFullPath($env:TEMP)
     function Assert-Equal {
         param($Expected, $Actual, [string]$Name)
         if ([string]$Expected -eq [string]$Actual) {
@@ -1206,7 +1209,7 @@ function Invoke-SelfTest {
     Assert-Equal $true ($updated -match '"LaunchOptions"\s+"-DX12"') '다른 게임 실행 옵션 보존'
 
     # 삽입한 결과를 다시 파싱해서 왕복 검증
-    $tmp = Join-Path $env:TEMP ('d2sfh-selftest-{0}.vdf' -f ([guid]::NewGuid().ToString('N')))
+    $tmp = Join-Path $testTempRoot ('d2sfh-selftest-{0}.vdf' -f ([guid]::NewGuid().ToString('N')))
     [System.IO.File]::WriteAllText($tmp, $updated, (New-Object System.Text.UTF8Encoding($false)))
     Assert-Equal $launch (Get-LaunchOptions -LocalConfigPath $tmp) '기록 후 다시 읽기(왕복)'
 
@@ -1245,7 +1248,7 @@ function Invoke-SelfTest {
     Write-Host "`n== 게임 폴더 탐지 (라이브러리를 옮긴 경우) ==" -ForegroundColor Cyan
     # 게임을 다른 라이브러리로 옮기면 예전 자리에 빈 폴더와 매니페스트가 남을 수 있다.
     # 폴더 존재만 보면 그 빈 폴더를 잡아 실행 옵션이 엉뚱한 곳을 가리키게 된다.
-    $fakeRoot = Join-Path $env:TEMP ('d2sfh-move-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+    $fakeRoot = Join-Path $testTempRoot ('d2sfh-move-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
     $oldLib   = Join-Path $fakeRoot 'Steam'
     $newLib   = Join-Path $fakeRoot 'New[1]Drive'
     New-Item -ItemType Directory -Path (Join-Path $oldLib 'steamapps\common\Destiny 2') -Force | Out-Null   # 빈 껍데기
@@ -1323,7 +1326,7 @@ function Invoke-SelfTest {
     Assert-Null (Get-LaunchOptionExePath -Options $null) 'null 옵션은 null'
 
     Write-Host "`n== 진단 정보 생성 ==" -ForegroundColor Cyan
-    $diagRoot = Join-Path $env:TEMP ('d2sfh-diag-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+    $diagRoot = Join-Path $testTempRoot ('d2sfh-diag-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
     $diagGame = Join-Path $diagRoot 'steamapps\common\Destiny 2'
     New-Item -ItemType Directory -Path (Join-Path $diagRoot 'steamapps') -Force | Out-Null
     New-Item -ItemType Directory -Path $diagGame -Force | Out-Null
@@ -1357,7 +1360,7 @@ function Invoke-SelfTest {
     Remove-Item -LiteralPath $diagRoot -Recurse -Force -ErrorAction SilentlyContinue
 
     Write-Host "`n== 백업 정리 ==" -ForegroundColor Cyan
-    $bakDir = Join-Path $env:TEMP ('d2sfh-bak-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+    $bakDir = Join-Path $testTempRoot ('d2sfh-bak-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
     New-Item -ItemType Directory -Path $bakDir -Force | Out-Null
     # 오래된 것부터 25개를 만든다. 시각을 직접 지정해 순서를 확실히 한다.
     for ($n = 1; $n -le 25; $n++) {
@@ -1380,7 +1383,7 @@ function Invoke-SelfTest {
 
     Write-Host "`n== 내려받은 파일 형식 검사 ==" -ForegroundColor Cyan
     Assert-Equal $true (Test-IsExecutable -Path (Join-Path $env:WINDIR 'notepad.exe')) '실행 파일을 실행 파일로 판정'
-    $notExe = Join-Path $env:TEMP ('d2sfh-notexe-{0}.exe' -f ([guid]::NewGuid().ToString('N')))
+    $notExe = Join-Path $testTempRoot ('d2sfh-notexe-{0}.exe' -f ([guid]::NewGuid().ToString('N')))
     Set-Content -LiteralPath $notExe -Value '<html>404 Not Found</html>' -Encoding UTF8
     Assert-Equal $false (Test-IsExecutable -Path $notExe) 'HTML 오류 페이지를 걸러냄'
     Remove-Item $notExe -Force -ErrorAction SilentlyContinue
@@ -1428,7 +1431,7 @@ function Invoke-SelfTest {
     # 이 둘이 섞이면 정상 파일을 오류로 알리거나 그 반대가 된다.
     $writeTmp = {
         param([string]$Content)
-        $p = Join-Path $env:TEMP ('d2sfh-t-{0}.vdf' -f ([guid]::NewGuid().ToString('N')))
+        $p = Join-Path $testTempRoot ('d2sfh-t-{0}.vdf' -f ([guid]::NewGuid().ToString('N')))
         [System.IO.File]::WriteAllText($p, $Content, (New-Object System.Text.UTF8Encoding($false)))
         return $p
     }
@@ -1489,7 +1492,7 @@ function Invoke-SelfTest {
 
     Write-Host "`n== 계정 목록 (가짜 userdata) ==" -ForegroundColor Cyan
     # MostRecent 키가 없는 Steam 버전이 있어 AutoLogin 도 함께 본다. 그 분기를 못 박는다.
-    $accRoot = Join-Path $env:TEMP ('d2sfh-acc-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+    $accRoot = Join-Path $testTempRoot ('d2sfh-acc-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
     foreach ($id in @('11111111', '22222222', '44444444', '0')) {
         New-Item -ItemType Directory -Path (Join-Path $accRoot "userdata\$id\config") -Force | Out-Null
         Set-Content -LiteralPath (Join-Path $accRoot "userdata\$id\config\localconfig.vdf") -Value '"UserLocalConfigStore"' -Encoding UTF8
@@ -1612,7 +1615,7 @@ function Invoke-SelfTest {
     Remove-Item -LiteralPath $accRoot -Recurse -Force -ErrorAction SilentlyContinue
 
     Write-Host "`n== 경로 표기 복원 ==" -ForegroundColor Cyan
-    $caseRoot = Join-Path $env:TEMP ('d2sfh-case-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+    $caseRoot = Join-Path $testTempRoot ('d2sfh-case-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
     New-Item -ItemType Directory -Path (Join-Path $caseRoot 'MiXeDcAsE') -Force | Out-Null
     Assert-Equal 'MiXeDcAsE' `
         (Split-Path (Get-CanonicalPath -Path (Join-Path $caseRoot 'MiXeDcAsE').ToLower()) -Leaf) `
@@ -1627,11 +1630,11 @@ function Invoke-SelfTest {
     # 실제 백업 폴더를 건드리지 않도록 저장 위치만 임시로 갈아 끼운다.
     $savedStateDir     = $script:StateDir
     $savedSettingsPath = $script:SettingsPath
-    $stateRoot = Join-Path $env:TEMP ('d2sfh-state-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
+    $stateRoot = Join-Path $testTempRoot ('d2sfh-state-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
     $script:StateDir     = $stateRoot
     $script:SettingsPath = Join-Path $stateRoot 'settings.json'
     try {
-        $srcVdf = Join-Path $env:TEMP ('d2sfh-src-{0}.vdf' -f ([guid]::NewGuid().ToString('N')))
+        $srcVdf = Join-Path $testTempRoot ('d2sfh-src-{0}.vdf' -f ([guid]::NewGuid().ToString('N')))
         [System.IO.File]::WriteAllText($srcVdf, '옛 내용', (New-Object System.Text.UTF8Encoding($false)))
         (Get-Item -LiteralPath $srcVdf).LastWriteTime = (Get-Date).AddDays(-10)
 
@@ -1748,7 +1751,7 @@ function Invoke-SelfTest {
     }
 
     Write-Host "`n== 실행하지 않는 파일 확인 및 복구 상태 ==" -ForegroundColor Cyan
-    $applyRoot = Join-Path $env:TEMP ('d2sfh-apply-{0}' -f [guid]::NewGuid().ToString('N'))
+    $applyRoot = Join-Path $testTempRoot ('d2sfh-apply-{0}' -f [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $applyRoot -Force | Out-Null
     try {
         Assert-Equal $false (Test-SteamFixFile -GameDir '').Checked '경로가 없으면 확인하지 않음'
@@ -1819,7 +1822,7 @@ function Invoke-SelfTest {
     }
     finally { Remove-Item -LiteralPath $applyRoot -Recurse -Force }
 
-    $checkRoot = Join-Path $env:TEMP ('d2sfh-regression-' + [guid]::NewGuid().ToString('N'))
+    $checkRoot = Join-Path $testTempRoot ('d2sfh-regression-' + [guid]::NewGuid().ToString('N'))
     $previousState = $script:StateDir
     try {
         $script:StateDir = [IO.Directory]::CreateDirectory((Join-Path $checkRoot 'state[1]')).FullName
@@ -1996,7 +1999,7 @@ function Invoke-SelfTest {
                 Assert-Equal $true ($newRegion -match 'LaunchOptions') '삽입 구간이 LaunchOptions'
             }
 
-            $tmpReal = Join-Path $env:TEMP ('d2sfh-real-{0}.vdf' -f ([guid]::NewGuid().ToString('N')))
+            $tmpReal = Join-Path $testTempRoot ('d2sfh-real-{0}.vdf' -f ([guid]::NewGuid().ToString('N')))
             [System.IO.File]::WriteAllText($tmpReal, $mod, (New-Object System.Text.UTF8Encoding($false)))
             Assert-Equal $probe (Get-LaunchOptions -LocalConfigPath $tmpReal) '한글 경로 포함 값 왕복'
 
