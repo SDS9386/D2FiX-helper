@@ -20,7 +20,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$script:AppVersion = '2.0.0'
+$script:AppVersion = '2.0.1'
 $script:HelperReleasesLatestUrl = 'https://github.com/SDS9386/D2FiX-helper/releases/latest'
 $script:AppId       = '1085660'
 $script:GameName    = 'Destiny 2'
@@ -64,14 +64,23 @@ function Compare-HelperVersion {
 
 function Get-ReleaseRedirectLocation {
     param($Response)
-    if ([int]$Response.StatusCode -in 301,302,303,307,308) { return $Response.Headers['Location'] }
+    if ([int]$Response.StatusCode -in 301,302,303,307,308) {
+        $location = $Response.Headers['Location']
+        if ($location) {
+            $uri = [uri]::new([uri]$script:HelperReleasesLatestUrl, $location)
+            if ([string]::IsNullOrEmpty($uri.UserInfo)) { return $location }
+        }
+    }
 }
 
 function Get-LatestReleaseVersion {
     param([int]$TimeoutMs = 5000)
     $result = [pscustomobject]@{ Ok = $false; Tag = ''; Version = ''; Url = ''; Error = '' }
     try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $protocol = [Net.ServicePointManager]::SecurityProtocol
+        if ($protocol -ne [Net.SecurityProtocolType]::SystemDefault -and -not ($protocol -band [Net.SecurityProtocolType]::Tls12)) {
+            [Net.ServicePointManager]::SecurityProtocol = $protocol -bor [Net.SecurityProtocolType]::Tls12
+        }
         foreach ($method in 'HEAD','GET') {
             $request = [Net.HttpWebRequest]::Create($script:HelperReleasesLatestUrl)
             $request.AllowAutoRedirect = $false
@@ -94,7 +103,7 @@ function Get-LatestReleaseVersion {
         }
         if (-not $location) { throw '릴리스 주소를 받지 못했습니다.' }
         $uri = [uri]::new([uri]$script:HelperReleasesLatestUrl, $location)
-        if ($uri.Scheme -ne 'https' -or $uri.Host -ne 'github.com' -or -not $uri.IsDefaultPort -or
+        if ($uri.Scheme -ne 'https' -or $uri.Host -ne 'github.com' -or -not $uri.IsDefaultPort -or -not [string]::IsNullOrEmpty($uri.UserInfo) -or
             $uri.AbsolutePath -notmatch '^/SDS9386/D2FiX-helper/releases/tag/(v?([0-9]+(?:\.[0-9]+)+))$') {
             throw '공식 릴리스 주소에서 버전을 확인할 수 없습니다.'
         }
@@ -1134,8 +1143,9 @@ function Test-SteamRunning {
 }
 
 function Stop-SteamClient {
-    param([string]$SteamPath)
+    param([string]$SteamPath, [scriptblock]$ShouldCancel)
 
+    if ($ShouldCancel -and (& $ShouldCancel)) { return $false }
     if ([string]::IsNullOrWhiteSpace($SteamPath)) { return $false }
     $exe = Join-Path $SteamPath 'steam.exe'
     if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $false }
@@ -1147,6 +1157,7 @@ function Stop-SteamClient {
     while ($timer.Elapsed.TotalSeconds -lt 20) {
         if (-not (Test-SteamRunning)) { return $true }
         [void][Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke([Windows.Threading.DispatcherPriority]::Background, [Action]{})
+        if ($ShouldCancel -and (& $ShouldCancel)) { return $false }
         Start-Sleep -Milliseconds 100
     }
     return (-not (Test-SteamRunning))
@@ -1229,6 +1240,19 @@ function Invoke-SelfTest {
         if ($status -in 200,201,304,404) { Assert-Null $location "HTTP $status 응답의 Location 무시" }
         else { Assert-Equal $response.Headers.Location $location "HTTP $status 릴리스 리다이렉트 허용" }
     }
+    $response = [pscustomobject]@{ StatusCode = 302; Headers = @{ Location = 'https://user@github.com/SDS9386/D2FiX-helper/releases/tag/v2.1.0' } }
+    Assert-Null (Get-ReleaseRedirectLocation $response) '사용자 정보가 있는 릴리스 주소 거부'
+    $previousProtocol = [Net.ServicePointManager]::SecurityProtocol
+    $previousUrl = $script:HelperReleasesLatestUrl
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::SystemDefault
+        $script:HelperReleasesLatestUrl = 'invalid'
+        [void](Get-LatestReleaseVersion)
+        Assert-Equal 'SystemDefault' ([Net.ServicePointManager]::SecurityProtocol) '시스템 기본 TLS 정책 보존'
+    } finally {
+        [Net.ServicePointManager]::SecurityProtocol = $previousProtocol
+        $script:HelperReleasesLatestUrl = $previousUrl
+    }
     Initialize-Wpf
     Assert-Equal 'STA' ([Threading.Thread]::CurrentThread.GetApartmentState()) 'WPF STA 스레드'
     $testWindow = [Windows.Markup.XamlReader]::Parse((Get-MainWindowXaml))
@@ -1253,12 +1277,19 @@ function Invoke-SelfTest {
 
     # 모달 표시와 외부 조회만 대체한 뒤, 실제 메인 창의 상태 갱신 및 클릭 처리기를 실행한다.
     & {
-        $fixture = @{ Game = $false; Recovery = $false; Version = '2.0.1'; Notices = @() }
+        $fixture = @{ Game = $false; Recovery = $false; Notices = @() }
         function Test-GameFilesPresent { return $fixture.Game }
         function Test-SteamFixFile { return [pscustomobject]@{ Checked = $true; Blocked = 'steamfix.exe 없음' } }
         function Get-RecoveryFiles { if ($fixture.Recovery) { 'C:\fixture\steamfix.dat' } }
         function Get-RunningDestinyFixProcesses {}
-        function Get-LatestReleaseVersion { return [pscustomobject]@{ Ok = $true; Version = $fixture.Version; Url = 'https://example.invalid' } }
+        function Get-LatestReleaseVersion { return [pscustomobject]@{ Ok = $true; Version = '2.1.0'; Url = 'https://example.invalid' } }
+        function Wait-UpdateCheck {
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            while ($ui.UpdateCheckRunning -and $watch.Elapsed.TotalSeconds -lt 10) {
+                [void]$form.Dispatcher.Invoke([Windows.Threading.DispatcherPriority]::ApplicationIdle, [Action]{})
+                Start-Sleep -Milliseconds 10
+            }
+        }
         function Show-Note { param($Text,$Title,$Icon); $fixture.Notices += $Text }
         function Show-WpfDialog {
             param($Window)
@@ -1281,9 +1312,11 @@ function Invoke-SelfTest {
                 Assert-Equal $true ($lblStatus.Text -like '2단계 필요*') '경로 확인 후 실행 파일 준비 안내'
                 $click = [Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent)
                 $btnUpdate.RaiseEvent($click)
+                Wait-UpdateCheck
                 Assert-Equal 'Visible' $UpdateBar.Visibility '신규 릴리스 배너 표시'
-                $fixture.Version = 'v2.x'
+                function Get-LatestReleaseVersion { return [pscustomobject]@{ Ok = $true; Version = 'v2.x' } }
                 $btnUpdate.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                Wait-UpdateCheck
                 Assert-Equal 'Collapsed' $UpdateBar.Visibility '비교 불가 버전은 업데이트 배너 숨김'
                 Assert-Equal '릴리스 버전 형식을 확인할 수 없습니다.' $fixture.Notices[-1] '비교 불가 버전 안내'
             }
@@ -1471,6 +1504,10 @@ function Invoke-SelfTest {
     [IO.File]::WriteAllText((Join-Path $newLib 'steam.exe'), 'fixture')
     Assert-Equal $newLib (Select-SteamPath @('', $oldLib, $newLib)) '실행 파일 없는 과거 Steam 경로 건너뛰기'
     Assert-Equal $newLib (Select-SteamPath @('C:\bad|path', $newLib)) '잘못된 문자가 있는 Steam 후보에서 다음 설치로 전환'
+    & {
+        function Test-Path { throw '취소 후 경로 조회' }
+        Assert-Equal $false (Stop-SteamClient 'C:\fixture' -ShouldCancel { $true }) '창 닫기 요청 시 Steam 종료 즉시 중단'
+    }
     Assert-Equal $false (Stop-SteamClient '   ') '종료 요청에 Steam 경로가 없으면 바로 실패'
     [IO.File]::WriteAllText((Join-Path $oldLib 'steam.exe'), 'fixture')
     Assert-Equal $oldLib (Select-SteamPath @($oldLib, $newLib)) '유효한 Steam 후보 간 우선순위 보존'
@@ -2540,17 +2577,22 @@ function Show-MainWindow {
     $lblBackupPath.Text = "백업: $script:StateDir · 최근 $($script:BackupKeep)개 자동 보관"
     $LogDrawer.Add_Expanded({ $txtLog.ScrollToEnd() })
     $ui = @{ RecoveryFile = ''; Release = ''; Applied = $false; LogLines = 0 }
+    $ui.WindowClosed = $false
+    $ui.UpdateCheckRunning = $false
+    $form.Add_Closed({ $ui.WindowClosed = $true })
     $btnHelp.Add_Click({
         $guidePath = Join-Path $PSScriptRoot '사용법 (필독).txt'
         try { $body = [IO.File]::ReadAllText($guidePath) }
         catch { $body = "사용법 파일을 열 수 없습니다. 파일 위치: $guidePath" }
         Show-TextDialog -Owner $form -Title '사용법 보기' -Body $body
     })
-    $btnUpdate.Add_Click({
-        $btnUpdate.IsEnabled = $false
-        $form.Cursor = [Windows.Input.Cursors]::Wait
+    $updateTimer = [Windows.Threading.DispatcherTimer]::new()
+    $updateTimer.Interval = [TimeSpan]::FromMilliseconds(50)
+    $finishUpdate = {
+        $updateTimer.Stop()
         try {
-            $result = Get-LatestReleaseVersion
+            $result = $ui.Worker.EndInvoke($ui.Pending) | Select-Object -First 1
+            if ($ui.WindowClosed) { return }
             if (-not $result.Ok) { Show-Note $result.Error -Title '업데이트 확인' -Icon Warning; return }
             $cmp = Compare-HelperVersion $script:AppVersion $result.Version
             if ($null -ne $cmp -and $cmp -lt 0) {
@@ -2563,10 +2605,62 @@ function Show-MainWindow {
                 if ($null -eq $cmp) { Show-Note '릴리스 버전 형식을 확인할 수 없습니다.' -Title '업데이트 확인' -Icon Warning }
                 else { Show-Note '사용 중인 버전이 최신입니다.' -Title '업데이트 확인' }
             }
-        } finally { $btnUpdate.IsEnabled = $true; $form.Cursor = [Windows.Input.Cursors]::Arrow }
+        } catch {
+            if (-not $ui.WindowClosed) { Show-Note $_.Exception.Message -Title '업데이트 확인' -Icon Warning }
+        } finally {
+            $ui.Worker.Dispose()
+            $ui.Worker = $null
+            $ui.Pending = $null
+            $ui.UpdateCheckRunning = $false
+            if (-not $ui.WindowClosed) {
+                $btnUpdate.Content = '업데이트 확인'
+                $btnUpdate.IsEnabled = $true
+            }
+        }
+    }
+    $updateTimer.Add_Tick({ if ($ui.Pending.IsCompleted) { & $finishUpdate } })
+    $btnUpdate.Add_Click({
+        if ($ui.UpdateCheckRunning -or $ui.WindowClosed) { return }
+        $ui.UpdateCheckRunning = $true
+        $btnUpdate.IsEnabled = $false
+        $btnUpdate.Content = '확인 중...'
+        try {
+            $ui.Worker = [PowerShell]::Create()
+            [void]$ui.Worker.AddScript({
+                param($url, $version, $redirectFunction, $releaseFunction)
+                $script:HelperReleasesLatestUrl = $url
+                $script:AppVersion = $version
+                Set-Item Function:Get-ReleaseRedirectLocation ([scriptblock]::Create($redirectFunction))
+                Set-Item Function:Get-LatestReleaseVersion ([scriptblock]::Create($releaseFunction))
+                Get-LatestReleaseVersion
+            }).AddArgument($script:HelperReleasesLatestUrl).AddArgument($script:AppVersion).AddArgument(
+                ${function:Get-ReleaseRedirectLocation}.ToString()).AddArgument(${function:Get-LatestReleaseVersion}.ToString())
+            $ui.Pending = $ui.Worker.BeginInvoke()
+            $updateTimer.Start()
+        } catch {
+            if ($ui.Worker) { $ui.Worker.Dispose(); $ui.Worker = $null }
+            $ui.UpdateCheckRunning = $false
+            $btnUpdate.Content = '업데이트 확인'
+            $btnUpdate.IsEnabled = $true
+            Show-Note $_.Exception.Message -Title '업데이트 확인' -Icon Warning
+        }
     })
     $form.FindName('btnDismiss').Add_Click({ $UpdateBar.Visibility = 'Collapsed' })
-    $form.FindName('btnRelease').Add_Click({ if ($ui.Release) { Start-Process $ui.Release } })
+    $openTarget = {
+        param([string]$Target, [switch]$Folder, [switch]$Create)
+        try {
+            if ($Create) { [void][IO.Directory]::CreateDirectory($Target) }
+            if ($Folder) {
+                Start-Process (Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe') -ArgumentList ('"{0}"' -f $Target) -ErrorAction Stop
+            } else { Start-Process $Target -ErrorAction Stop }
+            return $true
+        } catch {
+            & $writeLog ("열기 실패: {0} ({1})" -f $Target, $_.Exception.Message)
+            Show-Failure -Text "다음 주소 또는 경로를 열지 못했습니다.`n$Target" -Detail $_.Exception.Message
+            return $false
+        }
+    }
+    $form.FindName('btnRelease').Add_Click({ if ($ui.Release) { [void](& $openTarget $ui.Release) } })
     $btnExpand.Add_Click({
         if ($ApplyDetails.Visibility -eq 'Collapsed') { $ApplyDetails.Visibility = 'Visible'; $btnExpand.Content = '설정 접기' }
         else { $ApplyDetails.Visibility = 'Collapsed'; $btnExpand.Content = '설정 보기' }
@@ -2612,7 +2706,8 @@ function Show-MainWindow {
         $form.Cursor = [Windows.Input.Cursors]::Wait
         try {
             $form.IsEnabled = $false
-            $stopped = Stop-SteamClient -SteamPath $script:SteamPath
+            $stopped = Stop-SteamClient -SteamPath $script:SteamPath -ShouldCancel { $ui.WindowClosed }
+            if ($ui.WindowClosed) { return $false }
         }
         finally {
             $form.IsEnabled = $true
@@ -2994,7 +3089,7 @@ function Show-MainWindow {
     })
 
     $btnDownload.Add_Click({
-        Start-Process $script:GuideUrl
+        if (-not (& $openTarget $script:GuideUrl)) { return }
         & $writeLog '브라우저에서 설치 안내(README)를 열었습니다.'
         & $writeLog ('배포 주소: {0}' -f $script:DownloadUrl)
         Show-Note ("열린 설치 안내의 최신 릴리스 링크를 누르세요.`n" +
@@ -3030,15 +3125,14 @@ function Show-MainWindow {
             Show-Note '게임 폴더를 먼저 확인해 주세요.'
             return
         }
-        Start-Process (Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe') -ArgumentList ('"{0}"' -f $script:GameDir)
+        if (-not (& $openTarget $script:GameDir -Folder)) { return }
         & $writeLog '게임 폴더를 열었습니다. 받은 steamfix.exe 를 이 폴더에 넣어 주세요.'
     })
 
     $openBackupDir = {
-        [void][IO.Directory]::CreateDirectory($script:StateDir)
+        if (-not (& $openTarget $script:StateDir -Folder -Create)) { return }
         $count = @(Get-ChildItem -LiteralPath $script:StateDir -Filter 'localconfig-*.vdf.bak' -File -ErrorAction SilentlyContinue).Count
         & $writeLog ('백업 폴더: {0} (현재 {1}개)' -f $script:StateDir, $count)
-        Start-Process (Join-Path ([Environment]::GetFolderPath('Windows')) 'explorer.exe') -ArgumentList ('"{0}"' -f $script:StateDir)
     }
 
     $btnBackupDir.Add_Click({ & $openBackupDir })
@@ -3153,6 +3247,7 @@ function Show-MainWindow {
             }
             $updated = Set-LaunchOptionsText -Text $text -NewValue $newValue
             if (Test-SteamRunning) { throw 'Steam이 다시 실행되어 저장을 중단했습니다. Steam을 종료한 뒤 다시 시도하세요.' }
+            if ($ui.WindowClosed) { return }
             $saved   = Save-LocalConfig -Path $acc.LocalConfig -Text $updated -ExpectedText $text -ExpectedBytes $snapshot.Bytes -AccountId $acc.AccountId
 
             & $writeLog ('설정 완료: {0}' -f $newValue)
@@ -3240,6 +3335,7 @@ function Show-MainWindow {
 
             $updated = Set-LaunchOptionsText -Text $text -NewValue $newValue
             if (Test-SteamRunning) { throw 'Steam이 다시 실행되어 저장을 중단했습니다. Steam을 종료한 뒤 다시 시도하세요.' }
+            if ($ui.WindowClosed) { return }
             $saved   = Save-LocalConfig -Path $acc.LocalConfig -Text $updated -ExpectedText $text -ExpectedBytes $snapshot.Bytes -AccountId $acc.AccountId
 
             & $writeLog ('되돌리기 완료. 남은 실행 옵션: <{0}>' -f $newValue)
@@ -3262,11 +3358,16 @@ function Show-MainWindow {
         }
     })
 
-    $lblFooter.Add_Click({ Start-Process $script:RepoUrl })
+    $lblFooter.Add_Click({ [void](& $openTarget $script:RepoUrl) })
 
-    $form.Add_Loaded({
-        & $writeLog 'Steam과 Destiny 2 설치 상태를 확인합니다.'
-        & $detect
+    $form.Add_ContentRendered({
+        if ($ui.DetectScheduled) { return }
+        $ui.DetectScheduled = $true
+        [void]$form.Dispatcher.BeginInvoke([Action]{
+            if ($ui.WindowClosed) { return }
+            & $writeLog 'Steam과 Destiny 2 설치 상태를 확인합니다.'
+            & $detect
+        }, [Windows.Threading.DispatcherPriority]::Background)
         $form.UpdateLayout()
         $form.Left = $area.Left + ($area.Width - $form.ActualWidth) / 2
         $form.Top = $area.Top + ($area.Height - $form.ActualHeight) / 2
@@ -3277,7 +3378,11 @@ function Show-MainWindow {
             $form.Top = [Math]::Max($area.Top, $area.Bottom - $form.ActualHeight)
         }
     })
-    [void](Show-WpfDialog $form)
+    try { [void](Show-WpfDialog $form) }
+    finally {
+        $ui.WindowClosed = $true
+        if ($ui.UpdateCheckRunning) { & $finishUpdate }
+    }
 }
 
 # ---------------------------------------------------------------------------

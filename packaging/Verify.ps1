@@ -1,7 +1,7 @@
 ﻿#Requires -PSEdition Desktop
 param(
     [string]$OutputDirectory,
-    [string]$Version = '2.0.0.0',
+    [string]$Version = '2.0.1.0',
     [switch]$SkipRootZipCheck
 )
 $ErrorActionPreference = 'Stop'
@@ -76,6 +76,23 @@ function Assert-EncodingAndEol {
     }
 
     Write-Host "OK: $Path ($EncodingMode, $EolMode)"
+}
+
+function Assert-EmbeddedIcon {
+    param([string]$ExePath)
+    if (-not ('HelperIconResources' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class HelperIconResources {
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint ExtractIconEx(string path, int index, IntPtr large, IntPtr small, uint count);
+}
+"@
+    }
+    $count = [HelperIconResources]::ExtractIconEx($ExePath, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0)
+    if ($count -lt 1 -or $count -eq [uint32]::MaxValue) { throw "No embedded EXE icon in '$ExePath' (ExtractIconEx = $count)." }
+    Write-Host "OK: $ExePath ExtractIconEx = $count"
 }
 
 function Assert-AppIcon {
@@ -309,6 +326,7 @@ try {
     Write-Host "OK: D2SteamFixHelper.exe FileVersion = $($verInfo.FileVersion)"
 
     Add-Type -AssemblyName System.Drawing
+    Assert-EmbeddedIcon $exePath
     $associatedIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($exePath)
     if ($null -eq $associatedIcon) {
         throw "ExtractAssociatedIcon returned null for '$exePath'."
