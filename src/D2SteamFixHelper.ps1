@@ -20,7 +20,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$script:AppVersion = '2.0.1'
+$script:AppVersion = '2.0.2'
 $script:HelperReleasesLatestUrl = 'https://github.com/SDS9386/D2FiX-helper/releases/latest'
 $script:AppId       = '1085660'
 $script:GameName    = 'Destiny 2'
@@ -68,7 +68,7 @@ function Get-ReleaseRedirectLocation {
         $location = $Response.Headers['Location']
         if ($location) {
             $uri = [uri]::new([uri]$script:HelperReleasesLatestUrl, $location)
-            if ([string]::IsNullOrEmpty($uri.UserInfo)) { return $location }
+            if ([string]::IsNullOrEmpty($uri.UserInfo) -and $location.Trim() -notmatch '^(?:[a-z][a-z0-9+.-]*:)?[/\\]{2}[^/\\?#]*@') { return $location }
         }
     }
 }
@@ -1242,6 +1242,8 @@ function Invoke-SelfTest {
     }
     $response = [pscustomobject]@{ StatusCode = 302; Headers = @{ Location = 'https://user@github.com/SDS9386/D2FiX-helper/releases/tag/v2.1.0' } }
     Assert-Null (Get-ReleaseRedirectLocation $response) '사용자 정보가 있는 릴리스 주소 거부'
+    $response.Headers.Location = 'https://@github.com/SDS9386/D2FiX-helper/releases/tag/v2.1.0'
+    Assert-Null (Get-ReleaseRedirectLocation $response) '빈 사용자 정보가 있는 릴리스 주소 거부'
     $previousProtocol = [Net.ServicePointManager]::SecurityProtocol
     $previousUrl = $script:HelperReleasesLatestUrl
     try {
@@ -1310,6 +1312,13 @@ function Invoke-SelfTest {
                 $script:SteamPath = $steam
                 & $refreshCurrent
                 Assert-Equal $true ($lblStatus.Text -like '2단계 필요*') '경로 확인 후 실행 파일 준비 안내'
+                function Test-SteamFixFile { return [pscustomobject]@{ Checked = $true; Blocked = '' } }
+                $getSelectedAccount = { [pscustomobject]@{ LocalConfig = 'fixture.vdf' } }
+                function Get-LaunchOptions { return '"C:\fixture\Game\steamfix.exe" %command%' }
+                function Get-ConfiguredSteamFix { return [pscustomobject]@{ ValidHeader = $true; HasLog = $false; Exe = 'C:\fixture\Game\steamfix.exe' } }
+                & $refreshCurrent
+                Assert-Equal '적용됨 — D2SteamFix 실행 옵션 활성' $lblStatus.Text '적용 완료 상태 표시'
+                Assert-Equal 'Visible' $Window.FindName('ApplyDetails').Visibility '적용 완료 후에도 3단계 되돌리기 바로 표시'
                 $click = [Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent)
                 $btnUpdate.RaiseEvent($click)
                 Wait-UpdateCheck
@@ -2430,7 +2439,7 @@ $(Get-ThemeResources)
 <TextBlock Name="Step2" Text="STEP 2 · steamfix.exe 준비" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,0,8,0"/><TextBlock Name="lblExe" Style="{StaticResource Summary}"/></DockPanel>
 <WrapPanel Name="DownloadActions"><Button Name="btnDownload" Content="다운로드 안내 열기"/><Button Name="btnCopyUrl" Content="다운로드 주소 복사"/></WrapPanel></StackPanel></Border>
 <Border Name="Card3" Style="{StaticResource Card}"><StackPanel>
-<DockPanel><Button DockPanel.Dock="Right" Name="btnExpand" Content="설정 보기" Visibility="Collapsed"/><TextBlock Name="Step3" Text="STEP 3 · Steam 실행 옵션 설정" VerticalAlignment="Center" FontWeight="SemiBold"/></DockPanel>
+<TextBlock Name="Step3" Text="STEP 3 · Steam 실행 옵션 설정" VerticalAlignment="Center" FontWeight="SemiBold"/>
 <StackPanel Name="ApplyDetails"><TextBox Name="txtLaunch" IsReadOnly="True" Margin="0,5" ToolTip="도우미 실행 부분 (기존 게임 인수 제외)"/>
 <WrapPanel><Button Name="btnApply" Content="자동으로 설정하기"/><Button Name="btnCopy" Content="복사해서 직접 넣기"/>
 <Button Name="btnRemove" Content="설정 되돌리기" Foreground="#EF5350"/></WrapPanel>
@@ -2571,12 +2580,12 @@ function Show-MainWindow {
     foreach ($name in 'lblGame','lblSteam','lblExe','lblWarn','lblStatus','lblStatusSub','pnlStatus','cmbAccount',
         'txtLaunch','txtLog','lblBackupPath','lblFooter','btnRefresh','btnUpdate','btnHelp','btnDiag','btnPick',
         'btnOpenFolder','btnDefender','btnDownload','btnCopyUrl','btnApply','btnCopy','btnRemove','btnBackupDir',
-        'Banner','BannerText','BannerActions','UpdateBar','UpdateText','LogDrawer','DownloadActions','ApplyDetails','btnExpand') {
+        'Banner','BannerText','BannerActions','UpdateBar','UpdateText','LogDrawer','DownloadActions') {
         Set-Variable -Name $name -Value ($form.FindName($name))
     }
     $lblBackupPath.Text = "백업: $script:StateDir · 최근 $($script:BackupKeep)개 자동 보관"
     $LogDrawer.Add_Expanded({ $txtLog.ScrollToEnd() })
-    $ui = @{ RecoveryFile = ''; Release = ''; Applied = $false; LogLines = 0 }
+    $ui = @{ RecoveryFile = ''; Release = ''; LogLines = 0 }
     $ui.WindowClosed = $false
     $ui.UpdateCheckRunning = $false
     $form.Add_Closed({ $ui.WindowClosed = $true })
@@ -2661,10 +2670,6 @@ function Show-MainWindow {
         }
     }
     $form.FindName('btnRelease').Add_Click({ if ($ui.Release) { [void](& $openTarget $ui.Release) } })
-    $btnExpand.Add_Click({
-        if ($ApplyDetails.Visibility -eq 'Collapsed') { $ApplyDetails.Visibility = 'Visible'; $btnExpand.Content = '설정 접기' }
-        else { $ApplyDetails.Visibility = 'Collapsed'; $btnExpand.Content = '설정 보기' }
-    })
     $writeLog = {
         param([string]$Message)
         $ui.LogLines += ($Message -split '\r?\n').Count
@@ -2800,12 +2805,6 @@ function Show-MainWindow {
         $lblSteam.Visibility = if ($pathsReady) { 'Collapsed' } else { 'Visible' }
         $lblWarn.Visibility = if ($lblWarn.Text) { 'Visible' } else { 'Collapsed' }
         $DownloadActions.Visibility = if ($exeReady) { 'Collapsed' } else { 'Visible' }
-        $btnExpand.Visibility = if ($applied) { 'Visible' } else { 'Collapsed' }
-        if (-not $applied -or -not $ui.Applied) {
-            $ApplyDetails.Visibility = if ($applied) { 'Collapsed' } else { 'Visible' }
-            $btnExpand.Content = '설정 보기'
-        }
-        $ui.Applied = $applied
         $btnApply.Content = if ($applied) { '설정 다시 확인/적용' } else { '자동으로 설정하기' }
         $BannerActions.Children.Clear()
         $ui.RecoveryFile = ''
@@ -3001,12 +3000,9 @@ function Show-MainWindow {
             $Banner.Visibility = 'Collapsed'
             $BannerActions.Children.Clear()
             $ui.RecoveryFile = ''
-            $ui.Applied = $false
             $lblSteam.Visibility = 'Visible'
             $lblWarn.Visibility = 'Collapsed'
             $DownloadActions.Visibility = 'Visible'
-            $ApplyDetails.Visibility = 'Visible'
-            $btnExpand.Visibility = 'Collapsed'
             $btnApply.Content = '자동으로 설정하기'
             foreach ($n in 1..3) {
                 $form.FindName("Card$n").Background = '#131A25'

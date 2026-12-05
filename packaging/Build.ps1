@@ -1,7 +1,7 @@
 ﻿#Requires -PSEdition Desktop
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [string]$Version = '2.0.1.0'
+    [string]$Version = '2.0.2.0'
 )
 $ErrorActionPreference = 'Stop'
 
