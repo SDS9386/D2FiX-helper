@@ -6,15 +6,19 @@ Windows에서 Destiny 2에 D2SteamFix를 적용할 때 사용하는 한국어 �
 
 | 배포본 | 실행 방법 |
 | --- | --- |
-| [EXE 다운로드](https://github.com/SDS9386/D2FiX-helper/releases/latest/download/D2SteamFixHelper.exe) | `D2SteamFixHelper.exe`를 두 번 누릅니다. 사용법은 창 안의 `[사용법 보기]`나 `D2SteamFixHelper.exe -Guide`로 열 수 있습니다. |
+| [EXE 다운로드](https://github.com/SDS9386/D2FiX-helper/releases/latest/download/D2SteamFixHelper.exe) | `D2SteamFixHelper.exe`를 두 번 누릅니다. 사용법은 창 상단의 `[사용법]` 버튼이나 `D2SteamFixHelper.exe -Guide`로 열 수 있습니다. |
 | [BAT 포함 ZIP 다운로드](https://github.com/SDS9386/D2FiX-helper/releases/latest/download/D2SteamFix.zip) | 압축을 모두 풀고 폴더 안의 `D2SteamFix 설치도우미.bat`를 두 번 누릅니다. 같은 폴더에 사용법과 PowerShell 스크립트가 들어 있습니다. |
 
 단일 EXE는 실행할 때 `%LOCALAPPDATA%\D2SteamFixHelper\runtime\run-<GUID>`에 스크립트와 사용법을 임시 추출해 실행한 뒤 종료 시 정리하며, 비정상 종료로 남은 오래된 임시 폴더도 다음 실행 시 정리합니다. EXE는 코드 서명이 없어 Windows에서 ‘알 수 없는 게시자’ 또는 SmartScreen의 ‘Windows의 PC 보호’ 경고가 표시될 수 있습니다. 두 배포본의 SHA-256 값은 릴리스 설명에서 확인할 수 있습니다. [최신 릴리스](https://github.com/SDS9386/D2FiX-helper/releases/latest)
 
 ## 도우미 창에서 하는 일
 
+`v2.0`은 데스티니 2 감성의 다크 테마 WPF 화면과 자체 기하학 엠블럼 내장 아이콘을 적용했습니다. 창은 상단 도구 모음(`다시 검사` · `업데이트 확인` · `사용법` · `작동 안 될 때`), 상단 상태 대시보드(상태 카드·계정 선택), 필요 시 표시되는 인라인 경고/복구 배너, 3단계 체크리스트, 접히는 작업 로그로 구성됩니다.
+
+- **수동 `[업데이트 확인]`(프라이버시/오프라인 원칙)** — 이 도우미는 평소에는 외부 서버와 통신하지 않습니다. 사용자가 상단의 `[업데이트 확인]` 버튼을 직접 눌렀을 때만 GitHub 최신 릴리스 태그를 확인하며, 파일을 자동으로 다운로드하거나 설치하지 않습니다.
+
 **1단계 · 설치 상태 확인** — Steam 폴더, Destiny 2 폴더, `steamfix.exe` 가 제자리에 있는지
-찾아서 보여줍니다. 게임을 다른 드라이브로 옮겼거나 폴더를 못 찾으면 직접 지정할 수 있습니다.
+찾아서 상단 상태 대시보드와 체크리스트에 보여줍니다. 게임을 다른 드라이브로 옮겼거나 폴더를 못 찾으면 직접 지정할 수 있으며, 게임 폴더 쓰기 권한 부족은 1단계 문구로, 게임 폴더 누락·복구 파일 감지 등은 인라인 경고/복구 배너로 즉시 안내합니다.
 
 **2단계 · `steamfix.exe` 준비** — **이 도우미는 `steamfix.exe` 를 포함하지 않습니다.**
 제작자가 배포하는 공식 파일을 그대로 쓰도록 안내만 합니다. `다운로드 안내 열기` 를 누르면
@@ -23,7 +27,7 @@ Windows에서 Destiny 2에 D2SteamFix를 적용할 때 사용하는 한국어 �
 **3단계 · 실행 옵션 설정** — 계정을 고르고 `자동으로 설정하기` 를 누르면 기록합니다. 이때
 다음 작업을 합니다.
 
-- 고치기 전에 `localconfig.vdf` 를 **백업**합니다 (최근 20개 보관, 위치는 창에 표시되고 눌러서 열립니다)
+- 고치기 전에 `localconfig.vdf` 를 **백업**합니다 (최근 20개 보관, 3단계 아래의 `[백업 폴더 열기 →]` 버튼으로 바로 열립니다)
 - Steam 이 켜져 있으면 먼저 종료를 제안합니다 (켜진 채로 고치면 Steam 이 나중에 덮어써서 설정이 사라집니다)
 - 자동 적용 전과 저장 후에 `steamfix.exe`의 존재와 MZ 헤더를 확인합니다. 파일을 실행하지 않으며,
   헤더를 읽을 수 없는 파일은 적용을 중단합니다. 같은 옵션을 다시 적용하면 Steam 종료, 쓰기, 백업을 생략합니다.
@@ -34,7 +38,7 @@ Windows에서 Destiny 2에 D2SteamFix를 적용할 때 사용하는 한국어 �
 
 수동 복사는 선택한 계정의 기존 인수를 포함합니다. Steam 속성에서 기존 값이 같은지 확인하고 붙여넣으세요. 수동 변경에는 백업이 없습니다. 다른 실행기가 %command%를 쓰면 자동 적용과 병합 복사를 멈춥니다. 이미 설정한 경로를 바꿀 때는 이전 폴더와 새 폴더에 복구 파일이 있는지도 확인합니다.
 
-되돌리려면 `설정 되돌리기` 를 누르면 됩니다. 직접 넣던 다른 실행 옵션이 있었다면 그건 남겨 둡니다.
+적용을 마친 뒤 되돌리려면 `[설정 보기]`를 눌러 3단계를 펼친 다음 `[설정 되돌리기]`를 누르면 됩니다. 직접 넣던 다른 실행 옵션이 있었다면 그건 남겨 둡니다.
 
 ---
 
@@ -59,6 +63,9 @@ Windows에서 Destiny 2에 D2SteamFix를 적용할 때 사용하는 한국어 �
 - 이 도우미는 **[D2SteamFix](https://github.com/d2checkpoint-com/D2SteamFix)(GPL-2.0) 의 코드를
   포함하지 않는 별개의 보조 도구**입니다. 원본을 고쳐 배포하는 것이 아니라, 공식 배포본을
   그대로 쓰도록 설정만 대신합니다. 프레임 개선 자체는 원본 제작자의 성과입니다.
+- 이 도우미는 평소 오프라인으로 동작하며 백그라운드 외부 통신을 하지 않습니다. 사용자가 상단의
+  `[업데이트 확인]` 버튼을 직접 눌렀을 때만 GitHub 최신 릴리스 태그를 조회하며, 자동 다운로드나
+  자동 설치는 수행하지 않습니다.
 - 고치는 파일은 Steam 의 `localconfig.vdf` 하나뿐이고, 그 안에서도 Destiny 2 의 실행 옵션
   항목만 건드립니다. 다른 게임 설정이나 계정 정보는 그대로 둡니다.
 
@@ -72,7 +79,8 @@ Windows에서 Destiny 2에 D2SteamFix를 적용할 때 사용하는 한국어 �
 | --- | --- |
 | [D2SteamFix 설치도우미.zip](D2SteamFix%20설치도우미.zip) | 압축을 풀어 바로 실행할 수 있는 BAT·스크립트·사용법 배포 ZIP |
 | [src/](src) | PowerShell 도우미, BAT 실행 파일, 사용법 |
-| [packaging/](packaging) | EXE 실행기 소스와 EXE·ZIP 빌드 스크립트 |
+| [packaging/](packaging) | EXE 실행기 소스와 EXE·ZIP 빌드·검증 스크립트 |
+| [packaging/app.ico](packaging/app.ico) | EXE와 창에 내장되는 멀티 해상도 기하학 엠블럼 아이콘(16·32·48·256px) |
 | [.github/workflows/](.github/workflows) | Windows 자동 검증(CI) 및 릴리스 워크플로 |
 | [개발 메모](src/개발.md) | 빌드 방법, 자체 검사, VDF 파서 설명 |
 

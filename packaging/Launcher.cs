@@ -54,7 +54,7 @@ internal static class Launcher
                 var info = new ProcessStartInfo
                 {
                     FileName = Path.Combine(system, @"WindowsPowerShell\v1.0\powershell.exe"),
-                    Arguments = "-NoLogo -NoProfile -STA -ExecutionPolicy Bypass -File \"" + script + "\"" + (selfTest ? " -SelfTest" : ""),
+                    Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File \"" + script + "\"" + (selfTest ? " -SelfTest" : ""),
                     WorkingDirectory = system,
                     UseShellExecute = false,
                     CreateNoWindow = true
@@ -97,9 +97,13 @@ internal static class Launcher
     {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        Color bgColor = Color.FromArgb(0x0D, 0x11, 0x18);
+        Color surfaceColor = Color.FromArgb(0x13, 0x1A, 0x25);
+        Color textColor = Color.FromArgb(0xE6, 0xEC, 0xF5);
         using (var source = Resource("guide"))
         using (var reader = new StreamReader(source, Encoding.UTF8))
         using (var guideFont = CreateGuideFont())
+        using (var appIcon = TryLoadAssociatedIcon())
         using (var form = new Form())
         {
             form.SuspendLayout();
@@ -108,18 +112,25 @@ internal static class Launcher
             form.Text = "D2SteamFix 사용법";
             form.Size = new Size(740, 600);
             form.StartPosition = FormStartPosition.CenterScreen;
-            form.BackColor = SystemColors.Window;
+            form.BackColor = bgColor;
+            form.ForeColor = textColor;
+            form.Padding = new Padding(12);
             form.Font = guideFont;
             form.KeyPreview = true;
+            if (appIcon != null)
+            {
+                form.Icon = appIcon;
+            }
 
             var box = new TextBox
             {
                 Multiline = true,
                 ReadOnly = true,
                 Dock = DockStyle.Fill,
+                BorderStyle = BorderStyle.None,
                 ScrollBars = ScrollBars.Vertical,
-                BackColor = SystemColors.Window,
-                ForeColor = SystemColors.WindowText,
+                BackColor = surfaceColor,
+                ForeColor = textColor,
                 Font = guideFont,
                 Text = reader.ReadToEnd()
             };
@@ -144,6 +155,22 @@ internal static class Launcher
             Application.Run(form);
         }
         return 0;
+    }
+
+    private static Icon TryLoadAssociatedIcon()
+    {
+        try
+        {
+            string location = Assembly.GetExecutingAssembly().Location;
+            if (!String.IsNullOrEmpty(location) && File.Exists(location))
+            {
+                return Icon.ExtractAssociatedIcon(location);
+            }
+        }
+        catch
+        {
+        }
+        return null;
     }
 
     private static Font CreateGuideFont()

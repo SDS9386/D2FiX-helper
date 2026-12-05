@@ -1,7 +1,7 @@
 ﻿#Requires -PSEdition Desktop
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [string]$Version = '1.0.5.0'
+    [string]$Version = '2.0.0.0'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -36,6 +36,10 @@ $csc = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirect
 if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) {
     throw "C# 컴파일러(csc.exe)를 찾지 못했습니다: $csc"
 }
+$iconPath = Join-Path $PSScriptRoot 'app.ico'
+if (-not (Test-Path -LiteralPath $iconPath -PathType Leaf)) {
+    throw "아이콘 파일(app.ico)을 찾지 못했습니다: $iconPath"
+}
 
 $assemblyInfoPath = Join-Path ([IO.Path]::GetTempPath()) ('D2SteamFixHelper.AssemblyInfo.' + [guid]::NewGuid().ToString('N') + '.cs')
 try {
@@ -51,6 +55,7 @@ using System.Reflection;
 
     & $csc /nologo /utf8output /warn:4 /warnaserror+ /target:winexe /platform:anycpu /optimize+ `
         /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
+        "/win32icon:$iconPath" `
         "/out:$out\D2SteamFixHelper.exe" `
         "/resource:$root\src\D2SteamFixHelper.ps1,helper" `
         "/resource:$root\src\사용법 (필독).txt,guide" `

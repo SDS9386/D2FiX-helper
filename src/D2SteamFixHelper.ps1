@@ -20,6 +20,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+$script:AppVersion = '2.0.0'
+$script:HelperReleasesLatestUrl = 'https://github.com/SDS9386/D2FiX-helper/releases/latest'
 $script:AppId       = '1085660'
 $script:GameName    = 'Destiny 2'
 $script:ExeName     = 'steamfix.exe'
@@ -43,6 +45,67 @@ $script:MutexName    = 'Local\D2SteamFixHelperKR-SingleInstance'
 # 등장한다. 단순 문자열 검색으로는 엉뚱한 곳을 고치게 되므로 블록 구조를
 # 실제로 따라 내려간다.
 # ---------------------------------------------------------------------------
+
+function Compare-HelperVersion {
+    param([string]$Current, [string]$Latest)
+    if ($Current -cnotmatch '^v?[0-9]+(?:\.[0-9]+)*\z' -or $Latest -cnotmatch '^v?[0-9]+(?:\.[0-9]+)*\z') { return $null }
+    $left = $Current.TrimStart('v').Split('.')
+    $right = $Latest.TrimStart('v').Split('.')
+    for ($i = 0; $i -lt [Math]::Max($left.Count, $right.Count); $i++) {
+        # 선행 0을 제거한 숫자는 자릿수와 사전순으로 정수 오버플로 없이 비교할 수 있다.
+        $a = ([string]$left[$i]).TrimStart('0')
+        $b = ([string]$right[$i]).TrimStart('0')
+        if ($a.Length -ne $b.Length) { return $a.Length.CompareTo($b.Length) }
+        $cmp = [string]::CompareOrdinal($a, $b)
+        if ($cmp) { return [Math]::Sign($cmp) }
+    }
+    return 0
+}
+
+function Get-ReleaseRedirectLocation {
+    param($Response)
+    if ([int]$Response.StatusCode -in 301,302,303,307,308) { return $Response.Headers['Location'] }
+}
+
+function Get-LatestReleaseVersion {
+    param([int]$TimeoutMs = 5000)
+    $result = [pscustomobject]@{ Ok = $false; Tag = ''; Version = ''; Url = ''; Error = '' }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        foreach ($method in 'HEAD','GET') {
+            $request = [Net.HttpWebRequest]::Create($script:HelperReleasesLatestUrl)
+            $request.AllowAutoRedirect = $false
+            $request.Method = $method
+            $request.UserAgent = "D2SteamFixHelper/$script:AppVersion"
+            $request.Timeout = $TimeoutMs
+            try { $response = $request.GetResponse() }
+            catch [Net.WebException] {
+                $errorResponse = $_.Exception.Response
+                if ($errorResponse) {
+                    try { $status = [int]$errorResponse.StatusCode }
+                    finally { $errorResponse.Close() }
+                    if ($method -eq 'HEAD' -and $status -in 405,501) { continue }
+                }
+                throw
+            }
+            try { $location = Get-ReleaseRedirectLocation $response }
+            finally { $response.Close() }
+            if ($location) { break }
+        }
+        if (-not $location) { throw '릴리스 주소를 받지 못했습니다.' }
+        $uri = [uri]::new([uri]$script:HelperReleasesLatestUrl, $location)
+        if ($uri.Scheme -ne 'https' -or $uri.Host -ne 'github.com' -or -not $uri.IsDefaultPort -or
+            $uri.AbsolutePath -notmatch '^/SDS9386/D2FiX-helper/releases/tag/(v?([0-9]+(?:\.[0-9]+)+))$') {
+            throw '공식 릴리스 주소에서 버전을 확인할 수 없습니다.'
+        }
+        $result.Tag = $Matches[1]
+        $result.Version = $Matches[2]
+        $result.Url = $uri.GetLeftPart([UriPartial]::Path)
+        $result.Ok = $true
+    }
+    catch { $result.Error = "업데이트를 확인하지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도하세요. ($($_.Exception.Message))" }
+    return $result
+}
 
 function Skip-VdfWhitespace {
     param([string]$Text, [hashtable]$Cur, [int]$End)
@@ -1083,7 +1146,7 @@ function Stop-SteamClient {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     while ($timer.Elapsed.TotalSeconds -lt 20) {
         if (-not (Test-SteamRunning)) { return $true }
-        [Windows.Forms.Application]::DoEvents()
+        [void][Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke([Windows.Threading.DispatcherPriority]::Background, [Action]{})
         Start-Sleep -Milliseconds 100
     }
     return (-not (Test-SteamRunning))
@@ -1152,6 +1215,90 @@ function Invoke-SelfTest {
 
     $script:tPass = 0
     $script:tFail = 0
+    foreach ($case in @(
+        @('1.0.5','2.0.0',-1), @('v2.0.0','2.0.0',0), @('2.0.0','2.0.1',-1),
+        @('2.0.2','2.0.10',-1), @('2.1.0','2.0.9',1), @('2.000','2',0)
+    )) {
+        Assert-Equal $case[2] (Compare-HelperVersion $case[0] $case[1]) "버전 비교 $($case[0]) / $($case[1])"
+    }
+    Assert-Null (Compare-HelperVersion '2.x' '2.0.0') '잘못된 현재 버전 거부'
+    Assert-Null (Compare-HelperVersion '2.0' 'v2..0') '잘못된 최신 버전 거부'
+    foreach ($status in 301,302,303,307,308,200,201,304,404) {
+        $response = [pscustomobject]@{ StatusCode = $status; Headers = @{ Location = '/releases/tag/v2.1.0' } }
+        $location = Get-ReleaseRedirectLocation $response
+        if ($status -in 200,201,304,404) { Assert-Null $location "HTTP $status 응답의 Location 무시" }
+        else { Assert-Equal $response.Headers.Location $location "HTTP $status 릴리스 리다이렉트 허용" }
+    }
+    Initialize-Wpf
+    Assert-Equal 'STA' ([Threading.Thread]::CurrentThread.GetApartmentState()) 'WPF STA 스레드'
+    $testWindow = [Windows.Markup.XamlReader]::Parse((Get-MainWindowXaml))
+    try {
+        foreach ($controlName in 'cmbAccount','btnUpdate','btnApply','btnRemove','Card1','Card2','Card3','Banner','UpdateBar','LogDrawer','txtLaunch') {
+            Assert-Equal $true ($null -ne $testWindow.FindName($controlName)) "WPF XAML 컨트롤 $controlName"
+        }
+        $testWindow.Icon = New-AppWindowIcon
+        Assert-Equal $true ($testWindow.Icon.Width -gt 0) 'WPF 벡터 엠블럼 생성'
+        $testWindow.Content.Measure([Windows.Size]::new(740, 700))
+        $testWindow.Content.Arrange([Windows.Rect]::new(0, 0, 740, 700))
+        $testCombo = $testWindow.FindName('cmbAccount')
+        [void]$testCombo.ApplyTemplate()
+        Assert-Equal $true ($testCombo.Template.FindName('PART_Popup',$testCombo) -is [Windows.Controls.Primitives.Popup]) '다크 계정 목록 템플릿'
+        Assert-Equal 'Press' ($testCombo.Template.FindName('DropToggle',$testCombo).ClickMode) '계정 선택기는 누르는 즉시 열림'
+        $testCombo.IsEnabled = $false
+        Assert-Equal 0.45 ($testCombo.Template.FindName('ComboRoot',$testCombo).Opacity) '비활성 계정 선택기 밝기'
+        $focusTrigger = $testCombo.Template.Triggers | Where-Object { $_.Property.Name -eq 'IsKeyboardFocusWithin' -and $_.Value }
+        $focusSetter = $focusTrigger.Setters | Where-Object { $_.Property.Name -eq 'BorderBrush' -and $_.TargetName -eq 'KeyboardFocus' }
+        Assert-Equal '#FFEEF3FA' ([string]$focusSetter.Value) '키보드 포커스 시 밝은 테두리'
+    } finally { $testWindow.Close() }
+
+    # 모달 표시와 외부 조회만 대체한 뒤, 실제 메인 창의 상태 갱신 및 클릭 처리기를 실행한다.
+    & {
+        $fixture = @{ Game = $false; Recovery = $false; Version = '2.0.1'; Notices = @() }
+        function Test-GameFilesPresent { return $fixture.Game }
+        function Test-SteamFixFile { return [pscustomobject]@{ Checked = $true; Blocked = 'steamfix.exe 없음' } }
+        function Get-RecoveryFiles { if ($fixture.Recovery) { 'C:\fixture\steamfix.dat' } }
+        function Get-RunningDestinyFixProcesses {}
+        function Get-LatestReleaseVersion { return [pscustomobject]@{ Ok = $true; Version = $fixture.Version; Url = 'https://example.invalid' } }
+        function Show-Note { param($Text,$Title,$Icon); $fixture.Notices += $Text }
+        function Show-WpfDialog {
+            param($Window)
+            $script:SteamPath = 'C:\fixture\Steam'
+            $script:GameDir = 'C:\fixture\Game'
+            try {
+                & $refreshCurrent
+                Assert-Equal '1단계 필요 — 설치 경로 확인' $lblStatus.Text '빈 게임 폴더는 경로 확인 우선'
+                $fixture.Game = $true
+                $steam = $script:SteamPath
+                $script:SteamPath = $null
+                & $refreshCurrent
+                Assert-Equal '1단계 필요 — 설치 경로 확인' $lblStatus.Text 'Steam 미탐지 시 경로 확인 우선'
+                $fixture.Recovery = $true
+                & $refreshCurrent
+                Assert-Equal $true ($lblStatus.Text -like '권한 복구 필요*') '복구 차단은 경로 확인보다 우선'
+                $fixture.Recovery = $false
+                $script:SteamPath = $steam
+                & $refreshCurrent
+                Assert-Equal $true ($lblStatus.Text -like '2단계 필요*') '경로 확인 후 실행 파일 준비 안내'
+                $click = [Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent)
+                $btnUpdate.RaiseEvent($click)
+                Assert-Equal 'Visible' $UpdateBar.Visibility '신규 릴리스 배너 표시'
+                $fixture.Version = 'v2.x'
+                $btnUpdate.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                Assert-Equal 'Collapsed' $UpdateBar.Visibility '비교 불가 버전은 업데이트 배너 숨김'
+                Assert-Equal '릴리스 버전 형식을 확인할 수 없습니다.' $fixture.Notices[-1] '비교 불가 버전 안내'
+            }
+            finally { $Window.Close() }
+        }
+        $priorSteam = $script:SteamPath
+        $priorGame = $script:GameDir
+        $priorAccount = $script:SelectedAccountId
+        try { Show-MainWindow }
+        finally {
+            $script:SteamPath = $priorSteam
+            $script:GameDir = $priorGame
+            $script:SelectedAccountId = $priorAccount
+        }
+    }
     Assert-Equal $false (Test-EmptyString $null) '판독 실패는 빈 문자열 단정에서 거부'
     Assert-Equal $true (Test-EmptyString '') '길이가 0인 실제 문자열만 빈 옵션으로 인정'
 
@@ -1166,13 +1313,18 @@ function Invoke-SelfTest {
     Write-Host "`n== 구조 파서 (미끼 앱 ID 포함) ==" -ForegroundColor Cyan
     # 실제 localconfig.vdf 와 동일하게, apps 섹션보다 앞에 같은 앱 ID가
     # 스칼라 값으로 등장하는 상황을 재현한다.
-    # GUI를 띄우지 않는 픽스처에서도 DPI 기준값이 컨트롤 추가 전에 소비되는 회귀를 잡는다.
-    $dialogSource = (Get-Command Show-TextDialog).Definition
-    $layoutOrder = '(?s)\$dlg\.SuspendLayout\(\).*?\$dlg\.AutoScaleDimensions\s*=\s*New-Object Drawing\.SizeF\(96,\s*96\).*?' +
-        '\$dlg\.AutoScaleMode\s*=\s*''Dpi''.*?\$dlg\.Controls\.Add\(\$bar\).*?\$dlg\.ResumeLayout\(\$false\).*?' +
-        '\$dlg\.PerformLayout\(\).*?\$dlg\.ShowDialog\('
-    Assert-Equal $true ($dialogSource -match $layoutOrder) '안내 창은 96 DPI 기준으로 컨트롤을 구성한 뒤 배치'
-    Assert-Equal $true ($dialogSource -match '\$close\.AutoSize\s*=\s*\$true') '안내 창 닫기 버튼이 글꼴 크기에 맞춰 조정됨'
+    $testDialog = [Windows.Markup.XamlReader]::Parse((Get-HelperDialogXaml))
+    try {
+        $closeButton = $testDialog.FindName('CloseDialog')
+        $available = [Windows.Size]::new(540, 600)
+        $testDialog.Content.Measure($available)
+        $testDialog.Content.Arrange([Windows.Rect]::new(0, 0, 540, 600))
+        Assert-Equal $true ($testDialog.SizeToContent -eq 'Height' -and $closeButton.ActualHeight -gt 0) '안내 창은 96 DPI 논리 단위로 컨트롤 배치'
+        $height = $closeButton.DesiredSize.Height
+        $closeButton.FontSize *= 2
+        $closeButton.Measure($available)
+        Assert-Equal $true ($closeButton.DesiredSize.Height -gt $height) '안내 창 닫기 버튼이 글꼴 크기에 맞춰 조정됨'
+    } finally { $testDialog.Close() }
 
     $sample = @"
 "UserLocalConfigStore"
@@ -2113,409 +2265,318 @@ public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 }
 
 # ---------------------------------------------------------------------------
-# WinForms 컨트롤 만들기
-#
-# 컨트롤 하나마다 생성 · 문구 · 위치 · 크기 · 부모 등록이 네다섯 줄씩 붙는다.
-# 창 하나에 서른 개가 넘어가면 배치를 눈으로 좇을 수 없어지므로 한 줄로 만든다.
-# 좌표는 원래대로 절대 픽셀이다(고해상도 대응은 Form 의 AutoScaleMode 가 맡는다).
-# ---------------------------------------------------------------------------
-
-function New-UiFont {
-    param([double]$Size, [switch]$Bold)
-    $style = if ($Bold) { [System.Drawing.FontStyle]::Bold } else { [System.Drawing.FontStyle]::Regular }
-    return (New-Object System.Drawing.Font('맑은 고딕', [single]$Size, $style))
+function Initialize-Wpf {
+    Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase
 }
 
-# 컨트롤 종류와 무관한 속성만 처리한다. 아래 팩터리들이 공통으로 쓴다.
-function Set-UiCommon {
-    param(
-        $Control, $Parent, [string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H,
-        [double]$FontSize, [switch]$Bold, $ForeColor, [string]$Anchor
-    )
-    $Control.Text     = $Text
-    $Control.Location = New-Object System.Drawing.Point($X, $Y)
-    $Control.Size     = New-Object System.Drawing.Size($W, $H)
-    # 글꼴은 지정한 것만 바꾼다. 건드리지 않으면 Form 에 준 기본 글꼴을 물려받는다.
-    if ($FontSize -gt 0 -or $Bold) {
-        $size = if ($FontSize -gt 0) { $FontSize } else { 9 }
-        $Control.Font = New-UiFont -Size $size -Bold:$Bold
+function New-AppWindowIcon {
+    $group = [Windows.Media.DrawingGroup]::new()
+    $context = $group.Open()
+    try {
+        foreach ($layer in @(
+            @('#273347','M16,0 L30,8 30,24 16,32 2,24 2,8 Z'),
+            @('#131A25','M16,2 L28,9 28,23 16,30 4,23 4,9 Z'),
+            @('#D9B15F','M16,4 L26,16 16,28 6,16 Z'),
+            @('#131A25','M16,9 L22,16 16,23 10,16 Z'),
+            @('#5EC8E5','M16,12 L19,16 16,20 13,16 Z')
+        )) {
+            $context.DrawGeometry([Windows.Media.Brush]$layer[0], $null, [Windows.Media.Geometry]::Parse($layer[1]))
+        }
     }
-    if ($ForeColor) { $Control.ForeColor = $ForeColor }
-    if ($Anchor)    { $Control.Anchor    = $Anchor }
-    $Parent.Controls.Add($Control)
+    finally { $context.Close() }
+    $image = [Windows.Media.DrawingImage]::new($group)
+    $image.Freeze()
+    return $image
 }
 
-function New-UiLabel {
-    param(
-        $Parent, [string]$Text = '', [int]$X, [int]$Y, [int]$W, [int]$H = 20,
-        [double]$FontSize = 0, [switch]$Bold, $ForeColor, [string]$Anchor = '', [string]$TextAlign = ''
-    )
-    $c = New-Object System.Windows.Forms.Label
-    Set-UiCommon -Control $c -Parent $Parent -Text $Text -X $X -Y $Y -W $W -H $H `
-                 -FontSize $FontSize -Bold:$Bold -ForeColor $ForeColor -Anchor $Anchor | Out-Null
-    if ($TextAlign) { $c.TextAlign = $TextAlign }
-    return $c
+function Get-ThemeResources {
+@'
+<Window.Resources>
+  <Style TargetType="Window"><Setter Property="FontFamily" Value="Malgun Gothic"/></Style>
+  <Style TargetType="Button">
+    <Setter Property="Foreground" Value="#EEF3FA"/><Setter Property="Background" Value="#1B2636"/>
+    <Setter Property="BorderBrush" Value="#34465D"/><Setter Property="Padding" Value="9,5"/><Setter Property="Margin" Value="0,2,4,2"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+      <Border Name="Frame" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" Padding="{TemplateBinding Padding}" CornerRadius="2">
+        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
+      </Border><ControlTemplate.Triggers>
+        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="#5EC8E5"/></Trigger>
+        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="#EEF3FA"/></Trigger>
+        <Trigger Property="IsPressed" Value="True"><Setter TargetName="Frame" Property="Opacity" Value="0.7"/></Trigger>
+        <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Frame" Property="Opacity" Value="0.45"/></Trigger>
+      </ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="Link" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+    <Setter Property="Foreground" Value="#5EC8E5"/><Setter Property="Background" Value="Transparent"/><Setter Property="BorderBrush" Value="Transparent"/><Setter Property="Padding" Value="1,3"/>
+  </Style>
+  <Style TargetType="TextBox"><Setter Property="Foreground" Value="#B7D7F0"/><Setter Property="Background" Value="#0D1118"/>
+    <Setter Property="BorderBrush" Value="#273347"/><Setter Property="FontFamily" Value="Consolas, Malgun Gothic"/><Setter Property="Padding" Value="7,5"/>
+    <Setter Property="IsReadOnly" Value="True"/></Style>
+  <Style TargetType="ScrollBar"><Setter Property="Width" Value="10"/><Setter Property="Template"><Setter.Value>
+    <ControlTemplate TargetType="ScrollBar"><Grid Background="#101620"><Track Name="PART_Track" Orientation="{TemplateBinding Orientation}" IsDirectionReversed="True">
+      <Track.DecreaseRepeatButton><RepeatButton Command="ScrollBar.PageUpCommand" Opacity="0"/></Track.DecreaseRepeatButton>
+      <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border Background="#44536A" Margin="2" CornerRadius="3"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+      <Track.IncreaseRepeatButton><RepeatButton Command="ScrollBar.PageDownCommand" Opacity="0"/></Track.IncreaseRepeatButton>
+    </Track></Grid></ControlTemplate>
+  </Setter.Value></Setter></Style>
+  <Style TargetType="ComboBoxItem"><Setter Property="Foreground" Value="#EEF3FA"/><Setter Property="Background" Value="#131A25"/>
+    <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBoxItem">
+      <Border Name="Item" Background="{TemplateBinding Background}" Padding="8,6"><ContentPresenter/></Border>
+      <ControlTemplate.Triggers><Trigger Property="IsSelected" Value="True"><Setter TargetName="Item" Property="Background" Value="#334053"/></Trigger>
+      <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Item" Property="Background" Value="#273347"/></Trigger></ControlTemplate.Triggers>
+    </ControlTemplate></Setter.Value></Setter></Style>
+  <Style TargetType="ComboBox"><Setter Property="Foreground" Value="#EEF3FA"/><Setter Property="Template"><Setter.Value>
+    <ControlTemplate TargetType="ComboBox"><Grid Name="ComboRoot"><ToggleButton Name="DropToggle" ClickMode="Press" BorderBrush="#34465D" Focusable="False" IsChecked="{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
+      <ToggleButton.Template><ControlTemplate TargetType="ToggleButton"><Border Name="Box" Background="#101620" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="2"/>
+      <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="#5EC8E5"/></Trigger></ControlTemplate.Triggers></ControlTemplate></ToggleButton.Template>
+    </ToggleButton><TextBlock Text="{TemplateBinding SelectionBoxItem}" Margin="8,5,24,5" IsHitTestVisible="False" TextTrimming="CharacterEllipsis"/>
+    <Path Data="M0,0 L8,0 4,4 Z" Fill="#5EC8E5" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" IsHitTestVisible="False"/>
+    <Popup Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False">
+      <Border Background="#131A25" BorderBrush="#34465D" BorderThickness="1" MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}">
+        <ScrollViewer MaxHeight="240"><ItemsPresenter/></ScrollViewer>
+      </Border></Popup>
+      <Border Name="KeyboardFocus" BorderThickness="1" CornerRadius="2" IsHitTestVisible="False"/>
+    </Grid><ControlTemplate.Triggers>
+      <Trigger Property="IsEnabled" Value="False"><Setter TargetName="ComboRoot" Property="Opacity" Value="0.45"/></Trigger>
+      <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="KeyboardFocus" Property="BorderBrush" Value="#EEF3FA"/></Trigger>
+    </ControlTemplate.Triggers></ControlTemplate>
+  </Setter.Value></Setter></Style>
+  <Style TargetType="Expander"><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Expander">
+    <StackPanel><ToggleButton IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}" HorizontalAlignment="Left" Content="{TemplateBinding Header}" Foreground="#9AA7BD">
+      <ToggleButton.Template><ControlTemplate TargetType="ToggleButton"><Border Name="Focus" BorderThickness="1" BorderBrush="Transparent" Padding="2,4"><DockPanel>
+        <TextBlock Name="Arrow" Text="▸" Margin="0,0,5,0" Foreground="#5EC8E5"/><ContentPresenter/></DockPanel></Border><ControlTemplate.Triggers>
+        <Trigger Property="IsChecked" Value="True"><Setter TargetName="Arrow" Property="Text" Value="▾"/></Trigger>
+        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Focus" Property="BorderBrush" Value="#5EC8E5"/></Trigger>
+      </ControlTemplate.Triggers></ControlTemplate></ToggleButton.Template></ToggleButton>
+      <ContentPresenter Name="DrawerBody" Visibility="Collapsed"/></StackPanel>
+    <ControlTemplate.Triggers><Trigger Property="IsExpanded" Value="True"><Setter TargetName="DrawerBody" Property="Visibility" Value="Visible"/></Trigger></ControlTemplate.Triggers>
+  </ControlTemplate></Setter.Value></Setter></Style>
+  <Style x:Key="Card" TargetType="Border"><Setter Property="Background" Value="#131A25"/><Setter Property="BorderBrush" Value="#273347"/>
+    <Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="11,8"/><Setter Property="Margin" Value="0,0,0,6"/><Setter Property="CornerRadius" Value="3"/></Style>
+  <Style x:Key="Summary" TargetType="TextBlock"><Setter Property="TextTrimming" Value="CharacterEllipsis"/><Setter Property="VerticalAlignment" Value="Center"/>
+    <Setter Property="ToolTip" Value="{Binding Text, RelativeSource={RelativeSource Self}}"/><Setter Property="Foreground" Value="#9AA7BD"/></Style>
+</Window.Resources>
+'@
 }
 
-function New-UiButton {
-    param(
-        $Parent, [string]$Text = '', [int]$X, [int]$Y, [int]$W, [int]$H = 26,
-        [double]$FontSize = 0, [switch]$Bold, $ForeColor, [string]$Anchor = ''
-    )
-    $c = New-Object System.Windows.Forms.Button
-    Set-UiCommon -Control $c -Parent $Parent -Text $Text -X $X -Y $Y -W $W -H $H `
-                 -FontSize $FontSize -Bold:$Bold -ForeColor $ForeColor -Anchor $Anchor | Out-Null
-    return $c
+function Get-MainWindowXaml {
+@"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="$script:WindowTitle" Width="740" SizeToContent="Height" Background="#0D1118" Foreground="#EEF3FA" FontFamily="Malgun Gothic" UseLayoutRounding="True">
+$(Get-ThemeResources)
+<ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><StackPanel>
+<Border Height="3"><Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+<GradientStop Color="#D9B15F" Offset="0"/><GradientStop Color="#5EC8E5" Offset="0.6"/><GradientStop Color="#273347" Offset="1"/></LinearGradientBrush></Border.Background></Border>
+<StackPanel Margin="16,12,16,8">
+<DockPanel LastChildFill="False"><Image Name="Emblem" Width="32" Height="32" Margin="0,0,8,0"/>
+<TextBlock Text="D2SteamFix 도우미" FontSize="21" FontWeight="SemiBold" VerticalAlignment="Center"/>
+<Border Background="#273347" VerticalAlignment="Center" Margin="7,0" Padding="5,2"><TextBlock Text="v$script:AppVersion" Foreground="#D9B15F" FontSize="10"/></Border>
+<WrapPanel DockPanel.Dock="Right"><Button Name="btnRefresh" Content="다시 검사"/><Button Name="btnUpdate" Content="업데이트 확인"/><Button Name="btnHelp" Content="사용법"/><Button Name="btnDiag" Content="작동 안 될 때"/></WrapPanel></DockPanel>
+<TextBlock Text="Destiny 2 Steam 실행 옵션 안전 설정 · 백업 · 복구 진단" Foreground="#9AA7BD" Margin="0,3,0,10"/>
+<Border Name="pnlStatus" Style="{StaticResource Card}" Padding="12"><DockPanel>
+<StackPanel DockPanel.Dock="Right" Width="184" Margin="10,0,0,0"><TextBlock Text="STEAM ACCOUNT" FontSize="10" Foreground="#9AA7BD" Margin="0,0,0,3"/>
+<ComboBox Name="cmbAccount" ToolTip="{Binding SelectedItem, RelativeSource={RelativeSource Self}}"/></StackPanel>
+<TextBlock Name="Diamond" Text="◆" FontSize="20" Foreground="#D9B15F" VerticalAlignment="Center" Margin="0,0,8,0"/>
+<StackPanel VerticalAlignment="Center"><TextBlock Name="lblStatus" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
+<TextBlock Name="lblStatusSub" Style="{StaticResource Summary}" Margin="0,3,0,0"/></StackPanel></DockPanel></Border>
+<Border Name="Banner" Style="{StaticResource Card}" Visibility="Collapsed"><StackPanel><TextBlock Name="BannerText" TextWrapping="Wrap"/>
+<WrapPanel Name="BannerActions"/></StackPanel></Border>
+<Border Name="UpdateBar" Style="{StaticResource Card}" BorderBrush="#5EC8E5" Visibility="Collapsed"><DockPanel>
+<WrapPanel DockPanel.Dock="Right"><Button Name="btnRelease" Content="릴리스 페이지 열기"/><Button Name="btnDismiss" Content="닫기"/></WrapPanel>
+<TextBlock Name="UpdateText" VerticalAlignment="Center" Foreground="#5EC8E5"/></DockPanel></Border>
+<Border Name="Card1" Style="{StaticResource Card}"><StackPanel><DockPanel>
+<Button DockPanel.Dock="Right" Name="btnPick" Content="게임 폴더 직접 지정"/><TextBlock Name="Step1" Text="STEP 1 · Steam 및 Destiny 2 경로 확인" VerticalAlignment="Center" Margin="0,0,8,0" FontWeight="SemiBold"/>
+<TextBlock Name="lblGame" Style="{StaticResource Summary}"/></DockPanel><TextBlock Name="lblSteam" Style="{StaticResource Summary}"/>
+<TextBlock Name="lblWarn" Foreground="#D9B15F" TextWrapping="Wrap"/></StackPanel></Border>
+<Border Name="Card2" Style="{StaticResource Card}"><StackPanel><DockPanel><WrapPanel DockPanel.Dock="Right">
+<Button Name="btnOpenFolder" Content="게임 폴더 열기"/><Button Name="btnDefender" Content="백신에 잡힐 때"/></WrapPanel>
+<TextBlock Name="Step2" Text="STEP 2 · steamfix.exe 준비" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,0,8,0"/><TextBlock Name="lblExe" Style="{StaticResource Summary}"/></DockPanel>
+<WrapPanel Name="DownloadActions"><Button Name="btnDownload" Content="다운로드 안내 열기"/><Button Name="btnCopyUrl" Content="다운로드 주소 복사"/></WrapPanel></StackPanel></Border>
+<Border Name="Card3" Style="{StaticResource Card}"><StackPanel>
+<DockPanel><Button DockPanel.Dock="Right" Name="btnExpand" Content="설정 보기" Visibility="Collapsed"/><TextBlock Name="Step3" Text="STEP 3 · Steam 실행 옵션 설정" VerticalAlignment="Center" FontWeight="SemiBold"/></DockPanel>
+<StackPanel Name="ApplyDetails"><TextBox Name="txtLaunch" IsReadOnly="True" Margin="0,5" ToolTip="도우미 실행 부분 (기존 게임 인수 제외)"/>
+<WrapPanel><Button Name="btnApply" Content="자동으로 설정하기"/><Button Name="btnCopy" Content="복사해서 직접 넣기"/>
+<Button Name="btnRemove" Content="설정 되돌리기" Foreground="#EF5350"/></WrapPanel>
+<DockPanel><Button Name="btnBackupDir" DockPanel.Dock="Right" Content="백업 폴더 열기 →" Style="{StaticResource Link}"/><TextBlock Name="lblBackupPath" Style="{StaticResource Summary}" FontSize="11"/></DockPanel></StackPanel></StackPanel></Border>
+<Expander Name="LogDrawer" Foreground="#9AA7BD" Header="작업 로그 보기 (0줄)" IsExpanded="False"><TextBox Name="txtLog" Height="110" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/></Expander>
+<DockPanel Margin="0,7,0,0"><TextBlock DockPanel.Dock="Right" Text="만든이 · SDS" Foreground="#9AA7BD" VerticalAlignment="Center"/><Button Name="lblFooter" HorizontalAlignment="Left" Style="{StaticResource Link}" FontSize="11" Content="원본: github.com/d2checkpoint-com/D2SteamFix (GPL-2.0) · 별개의 보조 도구"/></DockPanel>
+</StackPanel></StackPanel></ScrollViewer></Window>
+"@
 }
 
-function New-UiGroup {
-    param($Parent, [string]$Text = '', [int]$X, [int]$Y, [int]$W, [int]$H, [string]$Anchor = '')
-    $c = New-Object System.Windows.Forms.GroupBox
-    Set-UiCommon -Control $c -Parent $Parent -Text $Text -X $X -Y $Y -W $W -H $H -Anchor $Anchor | Out-Null
-    return $c
+function Get-HelperDialogXaml {
+@"
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ Background="#0D1118" Foreground="#EEF3FA" FontFamily="Malgun Gothic" WindowStartupLocation="CenterScreen" SizeToContent="Height" Width="540">
+$(Get-ThemeResources)
+<Grid Margin="16"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+<TextBlock Name="Heading" FontWeight="SemiBold" FontSize="18" Margin="0,0,0,10"/>
+<TextBox Grid.Row="1" Name="BodyBox" TextWrapping="Wrap" FontFamily="Malgun Gothic" VerticalScrollBarVisibility="Auto"/>
+<TextBlock Grid.Row="2" Name="Feedback" TextWrapping="Wrap" Margin="0,5"/>
+<WrapPanel Grid.Row="3" HorizontalAlignment="Right"><Button Name="Check" Content="파일 확인" Visibility="Collapsed"/>
+<Button Name="Copy" Visibility="Collapsed"/><Button Name="Accept" Content="계속" Visibility="Collapsed"/>
+<Button Name="CloseDialog" Content="닫기" IsCancel="True"/></WrapPanel></Grid></Window>
+"@
 }
 
-# 누를 수 있는 링크. 밑줄이 늘 그려져 있으면 문단이 시끄러워서, 필요하면
-# -HoverUnderline 으로 마우스를 올릴 때만 밑줄이 보이게 한다.
-function New-UiLink {
-    param(
-        $Parent, [string]$Text = '', [int]$X, [int]$Y, [int]$W, [int]$H = 20,
-        [double]$FontSize = 0, $LinkColor, [switch]$HoverUnderline, [string]$Anchor = ''
-    )
-    $c = New-Object System.Windows.Forms.LinkLabel
-    Set-UiCommon -Control $c -Parent $Parent -Text $Text -X $X -Y $Y -W $W -H $H `
-                 -FontSize $FontSize -Anchor $Anchor | Out-Null
-    if ($LinkColor)      { $c.LinkColor    = $LinkColor }
-    if ($HoverUnderline) { $c.LinkBehavior = 'HoverUnderline' }
-    return $c
+function Show-WpfDialog {
+    param([Windows.Window]$Window)
+    return $Window.ShowDialog()
 }
 
-# ---------------------------------------------------------------------------
-# 알림 창
-#
-# MessageBox 호출이 스무 군데를 넘는다. 제목 · 버튼 · 아이콘 · Out-Null 이 매번
-# 따라붙어 정작 중요한 문구가 묻히므로 세 가지 형태로 줄인다.
-# ---------------------------------------------------------------------------
+function Show-HelperDialog {
+    param($Owner, [string]$Title, [string]$Body, [string]$Tone = '#5EC8E5',
+          [string]$CopyLabel, [string]$CopyText, [switch]$Confirm, [switch]$Diagnostic, [string]$GameDir)
+    $dialog = [Windows.Markup.XamlReader]::Parse((Get-HelperDialogXaml))
+    $dialog.Title = $Title
+    $dialog.Icon = New-AppWindowIcon
+    $dialog.MaxHeight = [Windows.SystemParameters]::WorkArea.Height - 24
+    $dialog.MaxWidth = [Windows.SystemParameters]::WorkArea.Width - 16
+    if ($Owner -and $Owner.IsVisible) { $dialog.Owner = $Owner; $dialog.WindowStartupLocation = 'CenterOwner' }
+    $heading = $dialog.FindName('Heading')
+    $heading.Text = "◆  $Title"
+    $heading.Foreground = $Tone
+    $bodyBox = $dialog.FindName('BodyBox')
+    $bodyBox.Text = $Body
+    $feedback = $dialog.FindName('Feedback')
+    $close = $dialog.FindName('CloseDialog')
+    $close.Add_Click({ $dialog.Close() })
+    if ($Confirm) {
+        $accept = $dialog.FindName('Accept')
+        $accept.Visibility = 'Visible'
+        $accept.Background = '#D9B15F'
+        $accept.Foreground = '#0D1118'
+        $accept.Add_Click({ $dialog.DialogResult = $true })
+        $close.Content = '취소'
+    }
+    else {
+        $close.Background = '#D9B15F'
+        $close.Foreground = '#0D1118'
+    }
+    if ($CopyLabel) {
+        $copy = $dialog.FindName('Copy')
+        $copy.Visibility = 'Visible'
+        $copy.Content = $CopyLabel
+        $copy.Add_Click({
+            try {
+                if ($Diagnostic) { [Windows.Clipboard]::SetText($bodyBox.Text) }
+                else { [Windows.Clipboard]::SetText($CopyText) }
+                $feedback.Foreground = '#3DD598'
+                $feedback.Text = '복사했습니다.'
+            } catch { $feedback.Foreground = '#EF5350'; $feedback.Text = '복사하지 못했습니다. 글자를 직접 선택해 복사하세요.' }
+        })
+    }
+    if ($Diagnostic) {
+        $dialog.SizeToContent = 'Manual'
+        $dialog.MinWidth = 540
+        $dialog.MinHeight = 380
+        $dialog.Width = 740
+        $dialog.Height = 560
+        $bodyBox.FontFamily = 'Consolas, Malgun Gothic'
+        $feedback.Text = '공유 전 계정 이름·ID, 경로, 실행 인수와 로그의 개인 정보를 가리세요.'
+        $check = $dialog.FindName('Check')
+        $check.Visibility = 'Visible'
+        $check.Add_Click({
+            try {
+                $res = Test-SteamFixFile -GameDir $GameDir
+                $note = if ($res.Blocked) { $res.Blocked } elseif ($res.Checked) { $res.Note } else { '게임 폴더를 먼저 지정해 주세요.' }
+                $feedback.Foreground = if ($res.Checked -and -not $res.Blocked) { '#3DD598' } else { '#EF5350' }
+                $feedback.Text = $note
+                $bodyBox.AppendText([Environment]::NewLine + "[파일 확인] $GameDir — $note")
+                $bodyBox.ScrollToEnd()
+            } catch { $feedback.Foreground = '#EF5350'; $feedback.Text = "확인 실패: $($_.Exception.Message)" }
+        })
+    }
+    return ((Show-WpfDialog $dialog) -eq $true)
+}
 
 function Show-Note {
-    param(
-        [Parameter(Mandatory)][string]$Text,
-        [string]$Title = '알림',
-        [ValidateSet('Information', 'Warning', 'Question')][string]$Icon = 'Information'
-    )
-    [void][System.Windows.Forms.MessageBox]::Show($Text, $Title, 'OK', $Icon)
+    param([string]$Text, [string]$Title = '알림', [string]$Icon = 'Information')
+    $tone = if ($Icon -eq 'Warning') { '#D9B15F' } else { '#5EC8E5' }
+    [void](Show-HelperDialog -Owner $form -Title $Title -Body $Text -Tone $tone)
 }
 
-# 예외 메시지는 붙여 주기만 하고 창 종류는 하나로 통일한다.
-function Show-Failure {
-    param([Parameter(Mandatory)][string]$Text, [string]$Detail = '', [string]$Title = '오류')
-    $body = $Text
-    if ($Detail) { $body = $Text + [Environment]::NewLine + [Environment]::NewLine + $Detail }
-    [void][System.Windows.Forms.MessageBox]::Show($body, $Title, 'OK', 'Error')
-}
-
-# [예] 를 눌렀을 때만 $true. 호출부에서 DialogResult 를 비교하지 않아도 되게 한다.
 function Confirm-Action {
-    param(
-        [Parameter(Mandatory)][string]$Text,
-        [Parameter(Mandatory)][string]$Title,
-        [ValidateSet('Warning', 'Question')][string]$Icon = 'Question'
-    )
-    return ([System.Windows.Forms.MessageBox]::Show($Text, $Title, 'YesNo', $Icon) -eq
-            [System.Windows.Forms.DialogResult]::Yes)
+    param([string]$Text, [string]$Title, [string]$Icon = 'Question')
+    return Show-HelperDialog -Owner $form -Title $Title -Body $Text -Tone '#D9B15F' -Confirm
 }
 
-# 진단 정보를 창으로 보여준다. 무엇이 담기는지 눈으로 확인한 뒤 복사할 수 있어야
-# 안심하고 남에게 보낼 수 있다.
+function Show-Failure {
+    param([string]$Text, [string]$Detail, [string]$Title = '오류')
+    [void](Show-HelperDialog -Owner $form -Title $Title -Body (($Text,$Detail -ne '') -join [Environment]::NewLine) -Tone '#EF5350')
+}
+
 function Show-TextDialog {
-    param($Owner, [string]$Title, [string]$Body, [string]$CopyLabel, [string]$CopyText,
-          [string]$ActionLabel, [scriptblock]$OnAction)
-    $dlg = New-Object Windows.Forms.Form
-    try {
-        $dlg.SuspendLayout()
-        $dlg.Text = $Title
-        $dlg.StartPosition = 'CenterParent'
-        $dlg.Font = New-UiFont -Size 9
-        $dlg.AutoScaleDimensions = New-Object Drawing.SizeF(96,96)
-        $dlg.AutoScaleMode = 'Dpi'
-        $dlg.BackColor = [Drawing.Color]::White
-        $dlg.Size = New-Object Drawing.Size(650,480)
-        $txt = New-Object Windows.Forms.TextBox
-        $txt.Multiline = $true
-        $txt.ReadOnly = $true
-        $txt.ScrollBars = 'Vertical'
-        $txt.BackColor = [Drawing.Color]::White
-        $txt.Dock = 'Fill'
-        $txt.Text = $Body -replace '\r?\n', [Environment]::NewLine
-        $bar = New-Object Windows.Forms.FlowLayoutPanel
-        $bar.FlowDirection = 'RightToLeft'
-        $bar.Dock = 'Bottom'
-        $bar.AutoSize = $true
-        $close = New-Object Windows.Forms.Button
-        $close.Text = '닫기'
-        $close.AutoSize = $true
-        $close.DialogResult = 'Cancel'
-        $dlg.CancelButton = $close
-        $bar.Controls.Add($close)
-        if ($CopyLabel) {
-            $copy = New-Object Windows.Forms.Button
-            $copy.Text = $CopyLabel
-            $copy.AutoSize = $true
-            $copy.Add_Click({
-                try { [Windows.Forms.Clipboard]::SetText($CopyText); $copy.Text = '복사했습니다' }
-                catch { Show-Note '복사에 실패했습니다. 본문에서 직접 선택해 주세요.' }
-            })
-            $bar.Controls.Add($copy)
-        }
-        if ($ActionLabel -and $OnAction) {
-            $actionButton = New-Object Windows.Forms.Button
-            $actionButton.Text = $ActionLabel
-            $actionButton.AutoSize = $true
-            $actionButton.Add_Click($OnAction)
-            $bar.Controls.Add($actionButton)
-        }
-        $dlg.Controls.Add($txt)
-        $dlg.Controls.Add($bar)
-        $dlg.ResumeLayout($false)
-        $dlg.PerformLayout()
-        $dlg.Add_Shown({
-            $txt.SelectionLength = 0
-            [void]$close.Focus()
-        })
-        [void]$dlg.ShowDialog($Owner)
-    } finally { $dlg.Dispose() }
+    param($Owner, [string]$Title, [string]$Body, [string]$CopyLabel, [string]$CopyText)
+    [void](Show-HelperDialog -Owner $Owner -Title $Title -Body $Body -CopyLabel $CopyLabel -CopyText $CopyText)
 }
 
 function Show-DiagnosticWindow {
     param([string]$Report, $Owner, [string]$GameDir)
-
-    $dlg = New-Object System.Windows.Forms.Form
-    $dlg.SuspendLayout()
-    $dlg.Text                = '작동 안 될 때 — 진단 정보'
-    $dlg.Size                = New-Object System.Drawing.Size(760, 580)
-    $dlg.StartPosition       = 'CenterParent'
-    $dlg.FormBorderStyle     = 'Sizable'
-    $dlg.MinimizeBox         = $false
-    $dlg.Font                = New-UiFont -Size 9
-    $dlg.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
-    $dlg.AutoScaleMode       = 'Dpi'
-    $dlg.MinimumSize         = New-Object System.Drawing.Size(520, 360)
-
-    $lblHead = New-UiLabel -Parent $dlg -Text '게임이 작동하지 않을 때, 아래 내용을 도와주는 사람에게 보내면 원인을 빨리 찾을 수 있습니다.' `
-        -X 14 -Y 14 -W 720 -Anchor 'Top,Left,Right'
-
-    $lblSub = New-UiLabel -Parent $dlg -Text '문제가 있는 줄에는 <-- 표시가 붙습니다. 공유 전에 계정 이름·ID, 경로, 실행 인수와 로그의 개인 정보를 가리세요.' `
-        -X 14 -Y 34 -W 720 -ForeColor ([System.Drawing.Color]::FromArgb(95, 99, 104)) -Anchor 'Top,Left,Right'
-
-    $txt = New-Object System.Windows.Forms.TextBox
-    $txt.Location   = New-Object System.Drawing.Point(14, 60)
-    $txt.Size       = New-Object System.Drawing.Size(722, 440)
-    $txt.Anchor     = 'Top,Left,Right,Bottom'
-    $txt.Multiline  = $true
-    $txt.ReadOnly   = $true
-    $txt.ScrollBars = 'Both'
-    $txt.WordWrap   = $false
-    $txt.Font       = New-Object System.Drawing.Font('Consolas', 9)
-    $txt.BackColor  = [System.Drawing.Color]::White
-    $txt.Text       = $Report
-    $dlg.Controls.Add($txt)
-
-    $lblDone = New-UiLabel -Parent $dlg -X 14 -Y 512 -W 340 `
-        -ForeColor ([System.Drawing.Color]::FromArgb(0, 120, 40)) -Anchor 'Bottom,Left,Right'
-    $lblDone.AutoEllipsis = $true
-
-    $btnRun = New-UiButton -Parent $dlg -Text '파일 확인' -X 384 -Y 508 -W 120 -H 30 -Anchor 'Bottom,Right'
-    $btnCopy = New-UiButton -Parent $dlg -Text '복사하기' -X 516 -Y 508 -W 110 -H 30 -Anchor 'Bottom,Right'
-    $btnRun.Add_Click({
-        try {
-            $res = Test-SteamFixFile -GameDir $GameDir
-            $note = if ($res.Blocked) { $res.Blocked } elseif ($res.Checked) { $res.Note } else { '게임 폴더를 먼저 지정해 주세요.' }
-            $txt.AppendText([Environment]::NewLine + "[파일 확인] $GameDir — $note")
-            $lblDone.ForeColor = if ($res.Checked -and -not $res.Blocked) { [Drawing.Color]::DarkGreen } else { [Drawing.Color]::Firebrick }
-            $lblDone.Text = if ($res.Blocked -or -not $res.Checked) { "확인 필요: $note" } else { '파일 확인 완료 (프로그램은 실행하지 않음)' }
-        }
-        catch {
-            $lblDone.ForeColor = [Drawing.Color]::Firebrick
-            $lblDone.Text = ('확인 실패: {0}' -f $_.Exception.Message)
-        }
-    })
-
-    $btnClose = New-UiButton -Parent $dlg -Text '닫기' -X 634 -Y 508 -W 102 -H 30 -Anchor 'Bottom,Right'
-
-    $btnCopy.Add_Click({
-        try {
-            [System.Windows.Forms.Clipboard]::SetText($txt.Text)
-            $lblDone.ForeColor = [Drawing.Color]::DarkGreen
-            $lblDone.Text = '복사했습니다. 공유 전 개인 정보를 가리세요.'
-        }
-        catch { $lblDone.Text = '복사에 실패했습니다. 글자를 직접 선택해 복사해 주세요.' }
-    })
-    $btnClose.Add_Click({ $dlg.Close() })
-    $dlg.CancelButton = $btnClose
-
-    $dlg.ResumeLayout($false)
-    $dlg.PerformLayout()
-
-    # 텍스트 상자가 포커스를 가지면 전체가 파랗게 선택된 채로 떠서 보기 나쁘다.
-    $dlg.Add_Shown({
-        $txt.SelectionStart  = 0
-        $txt.SelectionLength = 0
-        [void]$btnCopy.Focus()
-    })
-
-    if ($Owner) { [void]$dlg.ShowDialog($Owner) } else { [void]$dlg.ShowDialog() }
-    $dlg.Dispose()
+    [void](Show-HelperDialog -Owner $Owner -Title '작동 안 될 때 — 진단 정보' -Body $Report -CopyLabel '전체 복사' -Diagnostic -GameDir $GameDir)
 }
 
 function Show-MainWindow {
+    Initialize-Wpf
     $script:SelectedAccountId = $null
-    Add-Type -AssemblyName System.Windows.Forms
-    Add-Type -AssemblyName System.Drawing
-    [System.Windows.Forms.Application]::EnableVisualStyles()
-
-    $uiFont   = New-UiFont -Size 9
-    $monoFont = New-Object System.Drawing.Font('Consolas', 9)
-    $okColor  = [System.Drawing.Color]::FromArgb(0, 120, 40)
-    $badColor = [System.Drawing.Color]::FromArgb(180, 30, 30)
-    $okBack   = [System.Drawing.Color]::FromArgb(232, 245, 233)
-    $badBack  = [System.Drawing.Color]::FromArgb(253, 236, 234)
-    $offFore  = [System.Drawing.Color]::FromArgb(95, 99, 104)
-    $offBack  = [System.Drawing.Color]::FromArgb(241, 243, 244)
-
-    $form = New-Object System.Windows.Forms.Form
-    $form.SuspendLayout()
-    $form.Text                = $script:WindowTitle
-    $form.Size                = New-Object System.Drawing.Size(720, 758)
-    # CenterScreen 은 '커서가 있는 모니터'를 기준으로 삼는다. 모니터가 여러 대면
-    # 창이 엉뚱한 화면에 떠서 안 뜬 것처럼 보이므로, 주 모니터에 직접 배치한다.
-    $form.StartPosition       = 'Manual'
-    $form.FormBorderStyle     = 'FixedSingle'
-    $form.MaximizeBox         = $false
-    $form.Font                = $uiFont
-    $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
-    $form.AutoScaleMode       = 'Dpi'
-
-    $header = New-UiLabel -Parent $form -Text 'Destiny 2 프레임 끊김 완화 도구(D2SteamFix)의 실행 옵션 설정을 대신해 줍니다.' -X 14 -Y 12 -W 680
-
-    # --- 1단계 -------------------------------------------------------------
-    $g1 = New-UiGroup -Parent $form -Text ' 1단계 · 설치 상태 확인 ' -X 14 -Y 38 -W 676 -H 156
-
-    $lblSteam = New-UiLabel -Parent $g1 -X 14 -Y 26 -W 648
-
-    $lblGame = New-UiLabel -Parent $g1 -X 14 -Y 50 -W 648
-
-    $lblExe = New-UiLabel -Parent $g1 -X 14 -Y 74 -W 648
-
-    $btnRefresh = New-UiButton -Parent $g1 -Text '다시 검사' -X 14 -Y 98 -W 110
-
-    $btnPick = New-UiButton -Parent $g1 -Text '게임 폴더 직접 지정' -X 132 -Y 98 -W 150
-    $btnHelp = New-UiButton -Parent $g1 -Text '사용법 보기' -X 290 -Y 98 -W 110
+    $okColor = '#3DD598'
+    $badColor = '#EF5350'
+    $offFore = '#D9B15F'
+    $okBack = '#132421'
+    $badBack = '#291A21'
+    $offBack = '#161F2D'
+    $form = [Windows.Markup.XamlReader]::Parse((Get-MainWindowXaml))
+    $form.Icon = New-AppWindowIcon
+    $area = [Windows.SystemParameters]::WorkArea
+    $form.MaxHeight = $area.Height - 24
+    $form.MaxWidth = $area.Width
+    $form.FindName('Emblem').Source = $form.Icon
+    foreach ($name in 'lblGame','lblSteam','lblExe','lblWarn','lblStatus','lblStatusSub','pnlStatus','cmbAccount',
+        'txtLaunch','txtLog','lblBackupPath','lblFooter','btnRefresh','btnUpdate','btnHelp','btnDiag','btnPick',
+        'btnOpenFolder','btnDefender','btnDownload','btnCopyUrl','btnApply','btnCopy','btnRemove','btnBackupDir',
+        'Banner','BannerText','BannerActions','UpdateBar','UpdateText','LogDrawer','DownloadActions','ApplyDetails','btnExpand') {
+        Set-Variable -Name $name -Value ($form.FindName($name))
+    }
+    $lblBackupPath.Text = "백업: $script:StateDir · 최근 $($script:BackupKeep)개 자동 보관"
+    $LogDrawer.Add_Expanded({ $txtLog.ScrollToEnd() })
+    $ui = @{ RecoveryFile = ''; Release = ''; Applied = $false; LogLines = 0 }
     $btnHelp.Add_Click({
         $guidePath = Join-Path $PSScriptRoot '사용법 (필독).txt'
         try { $body = [IO.File]::ReadAllText($guidePath) }
         catch { $body = "사용법 파일을 열 수 없습니다. 파일 위치: $guidePath" }
         Show-TextDialog -Owner $form -Title '사용법 보기' -Body $body
     })
-
-    # 평소엔 쓸 일이 없는 버튼이라 오른쪽 끝으로 밀어 둔다.
-    $btnDiag = New-UiButton -Parent $g1 -Text '작동 안 될 때' -X 512 -Y 98 -W 150
-
-    # 평소엔 비어 있고, 찾은 폴더에 게임 본체가 없을 때만 문구가 채워진다.
-    $lblWarn = New-UiLabel -Parent $g1 -X 14 -Y 128 -W 648 `
-        -FontSize 8.5 -ForeColor ([System.Drawing.Color]::FromArgb(176, 92, 0))
-
-    # --- 2단계 -------------------------------------------------------------
-    $g2 = New-UiGroup -Parent $form -Text ' 2단계 · steamfix.exe 준비 ' -X 14 -Y 202 -W 676 -H 92
-
-    $lblGuide = New-UiLabel -Parent $g2 -Text 'GitHub 최신 릴리스의 Assets에서 steamfix.exe 를 받아 게임 폴더에 넣어 주세요.' `
-        -X 14 -Y 24 -W 648
-
-    $btnDownload = New-UiButton -Parent $g2 -Text '다운로드 안내 열기' -X 14 -Y 52 -W 150
-
-    $btnCopyUrl = New-UiButton -Parent $g2 -Text '다운로드 주소 복사' -X 172 -Y 52 -W 150
-
-    $btnOpenFolder = New-UiButton -Parent $g2 -Text '게임 폴더 열기' -X 330 -Y 52 -W 130
-
-    $btnDefender = New-UiButton -Parent $g2 -Text '백신에 잡힐 때' -X 468 -Y 52 -W 130
-
-    # --- 3단계 -------------------------------------------------------------
-    $g3 = New-UiGroup -Parent $form -Text ' 3단계 · Steam 실행 옵션 설정 ' -X 14 -Y 302 -W 676 -H 222
-
-    $lblAccount = New-UiLabel -Parent $g3 -Text 'Steam 계정' -X 14 -Y 28 -W 80
-
-    $cmbAccount = New-Object System.Windows.Forms.ComboBox
-    $cmbAccount.Location      = New-Object System.Drawing.Point(96, 24)
-    $cmbAccount.Size          = New-Object System.Drawing.Size(566, 24)
-    $cmbAccount.DropDownStyle = 'DropDownList'
-    $g3.Controls.Add($cmbAccount)
-
-    # 실행 옵션 문자열만 보여주면 켜진 건지 꺼진 건지 알기 어렵다.
-    # 색으로 구분되는 상태 배너를 따로 둔다.
-    $pnlStatus = New-Object System.Windows.Forms.Panel
-    $pnlStatus.Location    = New-Object System.Drawing.Point(14, 52)
-    $pnlStatus.Size        = New-Object System.Drawing.Size(648, 44)
-    $pnlStatus.BorderStyle = 'FixedSingle'
-    $g3.Controls.Add($pnlStatus)
-
-    $lblStatus = New-UiLabel -Parent $pnlStatus -X 10 -Y 5 -W 626 -H 17 -FontSize 9 -Bold
-
-    $lblStatusSub = New-UiLabel -Parent $pnlStatus -X 10 -Y 23 -W 626 -H 17 -FontSize 8.5
-
-    $lblWillSet = New-UiLabel -Parent $g3 -Text '도우미 실행 부분 (기존 게임 인수 제외)' -X 14 -Y 104 -W 648 -H 18
-
-    $txtLaunch = New-Object System.Windows.Forms.TextBox
-    $txtLaunch.Location   = New-Object System.Drawing.Point(14, 122)
-    $txtLaunch.Size       = New-Object System.Drawing.Size(648, 24)
-    $txtLaunch.ReadOnly   = $true
-    $txtLaunch.Font       = $monoFont
-    $txtLaunch.BackColor  = [System.Drawing.Color]::White
-    $g3.Controls.Add($txtLaunch)
-
-    $btnApply = New-UiButton -Parent $g3 -Text '자동으로 설정하기' -X 14 -Y 156 -W 160 -H 32
-
-    $btnCopy = New-UiButton -Parent $g3 -Text '복사해서 직접 넣기' -X 182 -Y 156 -W 150 -H 32
-
-    $btnRemove = New-UiButton -Parent $g3 -Text '설정 되돌리기' -X 340 -Y 156 -W 130 -H 32
-
-    $btnBackupDir = New-UiButton -Parent $g3 -Text '백업 폴더 열기' -X 478 -Y 156 -W 130 -H 32
-
-    # 백업이 어디에 쌓이는지 알 수 없으면 불안하다. 경로를 그대로 보여주고
-    # 눌러서 바로 열 수 있게 한다.
-    $lblBackupPath = New-UiLink -Parent $g3 -Text ('백업 위치: {0}   ·   최근 {1}개 보관' -f $script:StateDir, $script:BackupKeep) `
-        -X 14 -Y 196 -W 648 -H 18 -FontSize 8.5 -LinkColor ([System.Drawing.Color]::FromArgb(95, 99, 104)) -HoverUnderline
-
-    # --- 로그 ---------------------------------------------------------------
-    $txtLog = New-Object System.Windows.Forms.TextBox
-    $txtLog.Location   = New-Object System.Drawing.Point(14, 538)
-    $txtLog.Size       = New-Object System.Drawing.Size(676, 140)
-    $txtLog.Multiline  = $true
-    $txtLog.ReadOnly   = $true
-    $txtLog.ScrollBars = 'Vertical'
-    $txtLog.BackColor  = [System.Drawing.Color]::FromArgb(248, 248, 248)
-    $form.Controls.Add($txtLog)
-
-    $lblFooter = New-UiLink -Parent $form -Text '원본: github.com/d2checkpoint-com/D2SteamFix (GPL-2.0) · 별개의 보조 도구' `
-        -X 14 -Y 684 -W 520
-
-    $lblCredit = New-UiLabel -Parent $form -Text '만든이 · SDS' `
-        -X 538 -Y 684 -W 152 -FontSize 8 -ForeColor ([System.Drawing.Color]::FromArgb(130, 130, 130)) -TextAlign 'MiddleRight'
-
-    $tips = New-Object Windows.Forms.ToolTip
-    foreach ($label in @($lblSteam,$lblGame,$lblExe,$lblWarn,$lblStatusSub,$lblBackupPath)) {
-        $label.AutoEllipsis = $true
-        $tips.SetToolTip($label, $label.Text)
-        $label.Add_TextChanged({ param($sender,$eventArgs) $tips.SetToolTip($sender, $sender.Text) })
-    }
-    $form.Add_FormClosed({ $tips.Dispose() })
-
-    $form.ResumeLayout($false)
-    $form.PerformLayout()
-
-    # --- 동작 ---------------------------------------------------------------
-
+    $btnUpdate.Add_Click({
+        $btnUpdate.IsEnabled = $false
+        $form.Cursor = [Windows.Input.Cursors]::Wait
+        try {
+            $result = Get-LatestReleaseVersion
+            if (-not $result.Ok) { Show-Note $result.Error -Title '업데이트 확인' -Icon Warning; return }
+            $cmp = Compare-HelperVersion $script:AppVersion $result.Version
+            if ($null -ne $cmp -and $cmp -lt 0) {
+                $ui.Release = $result.Url
+                $UpdateText.Text = "새 버전 v$($result.Version) 출시 (현재 v$script:AppVersion)"
+                $UpdateBar.Visibility = 'Visible'
+            } else {
+                $UpdateBar.Visibility = 'Collapsed'
+                $ui.Release = ''
+                if ($null -eq $cmp) { Show-Note '릴리스 버전 형식을 확인할 수 없습니다.' -Title '업데이트 확인' -Icon Warning }
+                else { Show-Note '사용 중인 버전이 최신입니다.' -Title '업데이트 확인' }
+            }
+        } finally { $btnUpdate.IsEnabled = $true; $form.Cursor = [Windows.Input.Cursors]::Arrow }
+    })
+    $form.FindName('btnDismiss').Add_Click({ $UpdateBar.Visibility = 'Collapsed' })
+    $form.FindName('btnRelease').Add_Click({ if ($ui.Release) { Start-Process $ui.Release } })
+    $btnExpand.Add_Click({
+        if ($ApplyDetails.Visibility -eq 'Collapsed') { $ApplyDetails.Visibility = 'Visible'; $btnExpand.Content = '설정 접기' }
+        else { $ApplyDetails.Visibility = 'Collapsed'; $btnExpand.Content = '설정 보기' }
+    })
     $writeLog = {
         param([string]$Message)
+        $ui.LogLines += ($Message -split '\r?\n').Count
+        $LogDrawer.Header = "작업 로그 보기 ($($ui.LogLines)줄)"
         $txtLog.AppendText(('[{0}] {1}{2}' -f (Get-Date -Format 'HH:mm:ss'), $Message, [Environment]::NewLine))
+        $txtLog.ScrollToEnd()
     }
 
     $getSelectedAccount = {
@@ -2526,11 +2587,12 @@ function Show-MainWindow {
 
     $setStatus = {
         param([string]$Title, [string]$Sub, $Fore, $Back)
-        $pnlStatus.BackColor    = $Back
+        $pnlStatus.Background    = $Back
         $lblStatus.Text         = $Title
-        $lblStatus.ForeColor    = $Fore
+        $lblStatus.Foreground    = $Fore
         $lblStatusSub.Text      = $Sub
-        $lblStatusSub.ForeColor = $Fore
+        $form.FindName('Diamond').Foreground = $Fore
+        $lblStatusSub.Foreground = '#9AA7BD'
     }
 
     # 설정을 쓰기 전에 Steam 을 반드시 닫아야 한다. 켜져 있으면 Steam 이 종료할 때
@@ -2547,14 +2609,14 @@ function Show-MainWindow {
             return $false
         }
 
-        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        $form.Cursor = [Windows.Input.Cursors]::Wait
         try {
-            $form.Enabled = $false
+            $form.IsEnabled = $false
             $stopped = Stop-SteamClient -SteamPath $script:SteamPath
         }
         finally {
-            $form.Enabled = $true
-            $form.Cursor = [System.Windows.Forms.Cursors]::Default
+            $form.IsEnabled = $true
+            $form.Cursor = [Windows.Input.Cursors]::Arrow
         }
         if (-not $stopped) {
             Show-Note 'Steam이 종료되지 않았습니다. 직접 종료한 뒤 다시 시도해 주세요.' -Icon 'Warning'
@@ -2592,6 +2654,27 @@ function Show-MainWindow {
             if (Confirm-Action -Text "$path`n`n충돌 파일이 있는 폴더를 열까요?" -Title '설정 파일 충돌') { & $selectInExplorer $path }
         }
     }
+    $addBannerAction = {
+        param([string]$Label, $Target)
+        $action = [Windows.Controls.Button]::new()
+        $action.Content = $Label
+        $action.Tag = $Target
+        $action.Add_Click({
+            param($sender, $eventArgs)
+            if ($sender.Tag -eq 'Recovery') {
+                $file = $ui.RecoveryFile
+                if ($file) {
+                    $exe = Join-Path ([IO.Path]::GetDirectoryName($file)) $script:ExeName
+                    if (Test-Path -LiteralPath $exe -PathType Leaf) { & $selectInExplorer $exe }
+                    else { & $selectInExplorer $file }
+                }
+            } else {
+                $sender.Tag.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+            }
+        })
+        [void]$BannerActions.Children.Add($action)
+    }
+
     $refreshCurrent = {
         $acc = & $getSelectedAccount
         $current = $null
@@ -2599,14 +2682,72 @@ function Show-MainWindow {
             try { $current = Get-LaunchOptions -LocalConfigPath $acc.LocalConfig } catch { $current = $null }
         }
         $files = @(Get-RecoveryFiles -GameDir $script:GameDir -Options $current)
+        $pathsReady = $script:SteamPath -and $script:GameDir -and (Test-GameFilesPresent $script:GameDir)
+        $exeCheck = Test-SteamFixFile $script:GameDir
+        $exeReady = $exeCheck.Checked -and -not $exeCheck.Blocked
+        $state = Get-ConfiguredSteamFix $current
+        $applied = $state -and $state.ValidHeader
+        $steps = @('Steam 및 Destiny 2 경로 확인','steamfix.exe 준비','Steam 실행 옵션 설정')
+        $done = @($pathsReady,$exeReady,$applied)
+        $primary = @($btnPick,$btnDownload,$btnApply)
+        $active = [array]::IndexOf($done,$false)
+        for ($i = 0; $i -lt 3; $i++) {
+            $n = $i + 1
+            $card = $form.FindName("Card$n")
+            $title = $form.FindName("Step$n")
+            $mark = if ($done[$i]) { '✓ ' } else { '' }
+            $title.Text = "$($mark)STEP $n · $($steps[$i])"
+            $card.Background = if ($done[$i]) { '#101620' } elseif ($active -eq $i) { '#161F2D' } else { '#131A25' }
+            $card.BorderBrush = if ($done[$i]) { '#1F2B3C' } elseif ($active -eq $i) { '#D9B15F' } else { '#273347' }
+            $primary[$i].Background = if ($active -eq $i) { '#D9B15F' } else { '#1B2636' }
+            $primary[$i].Foreground = if ($active -eq $i) { '#0D1118' } else { '#EEF3FA' }
+        }
+        $lblSteam.Visibility = if ($pathsReady) { 'Collapsed' } else { 'Visible' }
+        $lblWarn.Visibility = if ($lblWarn.Text) { 'Visible' } else { 'Collapsed' }
+        $DownloadActions.Visibility = if ($exeReady) { 'Collapsed' } else { 'Visible' }
+        $btnExpand.Visibility = if ($applied) { 'Visible' } else { 'Collapsed' }
+        if (-not $applied -or -not $ui.Applied) {
+            $ApplyDetails.Visibility = if ($applied) { 'Collapsed' } else { 'Visible' }
+            $btnExpand.Content = '설정 보기'
+        }
+        $ui.Applied = $applied
+        $btnApply.Content = if ($applied) { '설정 다시 확인/적용' } else { '자동으로 설정하기' }
+        $BannerActions.Children.Clear()
+        $ui.RecoveryFile = ''
+        $Banner.Visibility = 'Visible'
+        $Banner.BorderBrush = '#D9B15F'
         if ($files.Count) {
-            if (@(Get-RunningDestinyFixProcesses).Count) {
-                & $setStatus '● 게임/steamfix 실행 중 — steamfix.dat 감지' ($files -join ', ') $offFore $offBack
+            $ui.RecoveryFile = $files[0]
+            $running = @(Get-RunningDestinyFixProcesses)
+            if ($running.Count) {
+                $BannerText.Text = "$($running -join ', ') 실행 중입니다. 게임을 정상 종료한 뒤 몇 초 기다렸다가 다시 검사하세요."
+                & $setStatus '게임/steamfix 실행 중 — steamfix.dat 감지' ($files -join ', ') $offFore $offBack
             } else {
-                & $setStatus '● 권한 복구 필요 — steamfix.dat 잔류 (삭제 금지)' ($files -join ', ') $badColor $badBack
+                $Banner.BorderBrush = '#EF5350'
+                $BannerText.Text = '파일 탐색기에서 해당 폴더의 steamfix.exe를 직접 실행해 30초 복구 완료를 기다려 주세요. Win+R로 실행하면 작업 폴더가 달라질 수 있습니다.'
+                & $addBannerAction '복구 폴더 열기 (steamfix.exe 선택)' 'Recovery'
+                & $setStatus '권한 복구 필요 — steamfix.dat 잔류 감지 (삭제 금지)' ($files -join ', ') $badColor $badBack
             }
+            & $addBannerAction '상태 진단 보기' $btnDiag
+            & $addBannerAction '다시 검사' $btnRefresh
             return
         }
+        if (-not $pathsReady) {
+            $BannerText.Text = 'Steam 설치 경로와 destiny2.exe가 있는 게임 폴더를 확인하세요.'
+            & $addBannerAction '게임 폴더 직접 지정' $btnPick
+            & $addBannerAction '다시 검사' $btnRefresh
+            & $setStatus '1단계 필요 — 설치 경로 확인' $lblGame.Text $offFore $offBack
+            return
+        }
+        if ($script:GameDir -and -not $exeReady) {
+            $BannerText.Text = $exeCheck.Blocked
+            & $addBannerAction '다운로드 안내 열기' $btnDownload
+            & $addBannerAction '게임 폴더 열기' $btnOpenFolder
+            & $addBannerAction '백신에 잡힐 때' $btnDefender
+            & $setStatus '2단계 필요 — steamfix.exe를 게임 폴더에 넣어주세요' $script:GameDir $offFore $offBack
+            return
+        }
+        $Banner.Visibility = 'Collapsed'
         if (-not $acc) {
             if ($script:Accounts.Count -gt 0) {
                 & $setStatus '○ Steam 계정을 선택해 주세요' '목록에서 사용할 계정을 선택하면 현재 설정을 확인할 수 있습니다.' $offFore $offBack
@@ -2623,20 +2764,20 @@ function Show-MainWindow {
             return
         }
 
-        $state = Get-ConfiguredSteamFix $current
         if ($state -and -not $state.ValidHeader) {
             & $setStatus ('● 설정 확인 필요 — ' + $state.Message) $state.Exe $badColor $badBack
         } elseif ($state) {
             $logStatus = if ($state.HasLog) { '로그 있음' } else { '로그 없음' }
-            & $setStatus ("● 설정됨 — MZ 헤더 확인, $logStatus") $state.Exe $okColor $okBack
+            & $setStatus '적용됨 — D2SteamFix 실행 옵션 활성' "$($state.Exe) · $logStatus" $okColor $okBack
         } elseif ($current) {
-            & $setStatus '○ 도우미 실행 옵션 없음' ('현재 실행 옵션: ' + $current) $offFore $offBack
+            & $setStatus '설정 준비 완료 — 아직 적용 전' ('현재 실행 옵션: ' + $current) $offFore $offBack
         } else {
-            & $setStatus '○ 도우미 실행 옵션 없음' '오버레이 권한 복구 여부는 확인하지 않았습니다.' $offFore $offBack
+            & $setStatus '설정 준비 완료 — 아직 적용 전' '오버레이 권한 복구 여부는 확인하지 않았습니다.' $offFore $offBack
         }
     }
 
     $detect = {
+        $ui.Detecting = $true
         try {
             $script:SteamPath = $null
             $script:GameDir   = $null
@@ -2646,18 +2787,18 @@ function Show-MainWindow {
             $lblWarn.Text = ''
             foreach ($label in @($lblSteam,$lblGame,$lblExe)) {
                 $label.Text = '확인 중...'
-                $label.ForeColor = $offFore
+                $label.Foreground = $offFore
             }
             & $setStatus '○ 검사 중' '' $offFore $offBack
 
             $script:SteamPath = Get-SteamPath
             if ($script:SteamPath) {
                 $lblSteam.Text = ('Steam 설치 폴더 : {0}' -f $script:SteamPath)
-                $lblSteam.ForeColor = $okColor
+                $lblSteam.Foreground = $okColor
             }
             else {
                 $lblSteam.Text = 'Steam 설치 폴더 : 찾지 못했습니다. Steam이 설치되어 있는지 확인해 주세요.'
-                $lblSteam.ForeColor = $badColor
+                $lblSteam.Foreground = $badColor
             }
 
             $settings = Get-Settings
@@ -2678,11 +2819,11 @@ function Show-MainWindow {
             if ($script:GameDir) {
                 $lblGame.Text = ('Destiny 2 폴더  : {0}' -f $script:GameDir)
                 if ($manual) { $lblGame.Text += ' (직접 지정)' }
-                $lblGame.ForeColor = $okColor
+                $lblGame.Foreground = $okColor
             }
             else {
                 $lblGame.Text = 'Destiny 2 폴더  : 찾지 못했습니다. 아래 [게임 폴더 직접 지정]을 눌러 주세요.'
-                $lblGame.ForeColor = $badColor
+                $lblGame.Foreground = $badColor
             }
 
             if ($script:GameDir) {
@@ -2691,23 +2832,23 @@ function Show-MainWindow {
                     $size = [math]::Round((Get-Item -LiteralPath $exePath).Length / 1KB, 1)
                     if (Test-IsExecutable -Path $exePath) {
                         $marker = if (Test-DownloadMarker -Path $exePath) { ', 다운로드 출처 표시 있음' } else { '' }
-                        $lblExe.Text = ('steamfix.exe    : MZ 헤더 확인 ({0} KB{1})' -f $size, $marker)
-                        $lblExe.ForeColor = $okColor
+                        $lblExe.Text = ('steamfix.exe 확인됨 ({0} KB{1})' -f $size, $marker)
+                        $lblExe.Foreground = $okColor
                     }
                     else {
                         $lblExe.Text = ('steamfix.exe    : 실행 파일이 아닙니다 ({0} KB). 내려받다 실패한 것 같으니 다시 받아 주세요.' -f $size)
-                        $lblExe.ForeColor = $badColor
+                        $lblExe.Foreground = $badColor
                     }
                 }
                 else {
                     $lblExe.Text = 'steamfix.exe    : 게임 폴더에 없습니다. 2단계를 먼저 진행해 주세요.'
-                    $lblExe.ForeColor = $badColor
+                    $lblExe.Foreground = $badColor
                 }
                 $txtLaunch.Text = New-LaunchString -GameDir $script:GameDir
             }
             else {
                 $lblExe.Text = 'steamfix.exe    : 게임 폴더를 먼저 확인해 주세요.'
-                $lblExe.ForeColor = $badColor
+                $lblExe.Foreground = $badColor
                 $txtLaunch.Text = ''
             }
 
@@ -2742,6 +2883,7 @@ function Show-MainWindow {
                 if ($cmbAccount.Items.Count -gt 0) {
                     if (-not $script:SelectedAccountId) { $selectedIndex = 0 }
                     $cmbAccount.SelectedIndex = $selectedIndex
+                    if ($selectedIndex -ge 0) { $script:SelectedAccountId = $script:Accounts[$selectedIndex].AccountId }
                     if ($selectedIndex -lt 0) { & $writeLog '선택했던 계정을 찾지 못했습니다. 사용할 계정을 다시 선택하세요.' }
                 }
             }
@@ -2753,7 +2895,7 @@ function Show-MainWindow {
             $lblSteam.Text = 'Steam 설치 폴더 : 확인 실패'
             $lblGame.Text = 'Destiny 2 폴더 : 확인 실패'
             $lblExe.Text = 'steamfix.exe : 확인 실패'
-            foreach ($label in @($lblSteam,$lblGame,$lblExe)) { $label.ForeColor = $badColor }
+            foreach ($label in @($lblSteam,$lblGame,$lblExe)) { $label.Foreground = $badColor }
             $lblWarn.Text = ''
             & $writeLog ('검사 오류: {0}' -f $_.Exception.Message)
             $script:SteamPath = $null
@@ -2761,14 +2903,36 @@ function Show-MainWindow {
             $script:GameDir = $null
             $cmbAccount.Items.Clear()
             $txtLaunch.Clear()
-            & $setStatus '○ 검사 실패' $_.Exception.Message $badColor $badBack
+            $Banner.Visibility = 'Collapsed'
+            $BannerActions.Children.Clear()
+            $ui.RecoveryFile = ''
+            $ui.Applied = $false
+            $lblSteam.Visibility = 'Visible'
+            $lblWarn.Visibility = 'Collapsed'
+            $DownloadActions.Visibility = 'Visible'
+            $ApplyDetails.Visibility = 'Visible'
+            $btnExpand.Visibility = 'Collapsed'
+            $btnApply.Content = '자동으로 설정하기'
+            foreach ($n in 1..3) {
+                $form.FindName("Card$n").Background = '#131A25'
+                $form.FindName("Card$n").BorderBrush = '#273347'
+                $label = $form.FindName("Step$n")
+                $label.Text = $label.Text.TrimStart('✓',' ')
+            }
+            foreach ($button in $btnPick,$btnDownload,$btnApply) {
+                $button.Background = '#1B2636'
+                $button.Foreground = '#EEF3FA'
+            }
+            & $setStatus '검사 실패' $_.Exception.Message $badColor $badBack
             Show-Failure -Text '설치 상태를 확인하지 못했습니다.' -Detail $_.Exception.Message
         }
+        finally { $ui.Detecting = $false }
     }
 
     $btnRefresh.Add_Click({ & $detect })
 
-    $cmbAccount.Add_SelectedIndexChanged({
+    $cmbAccount.Add_SelectionChanged({
+        if ($ui.Detecting) { return }
         $selected = & $getSelectedAccount
         if ($selected) { $script:SelectedAccountId = $selected.AccountId }
         & $refreshCurrent
@@ -2791,12 +2955,17 @@ function Show-MainWindow {
 
     $btnPick.Add_Click({
         $chosen = $null
+        Add-Type -AssemblyName System.Windows.Forms
         $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
         try {
             $dlg.Description = 'Destiny 2 가 설치된 폴더를 선택해 주세요 (destiny2.exe 가 있는 폴더)'
             if ($script:GameDir) { $dlg.SelectedPath = $script:GameDir }
             elseif ($script:SteamPath) { $dlg.SelectedPath = $script:SteamPath }
-            if ($dlg.ShowDialog($form) -ne [System.Windows.Forms.DialogResult]::OK) { return }
+            $nativeOwner = [Windows.Forms.NativeWindow]::new()
+            $nativeOwner.AssignHandle([Windows.Interop.WindowInteropHelper]::new($form).Handle)
+            try {
+                if ($dlg.ShowDialog($nativeOwner) -ne [Windows.Forms.DialogResult]::OK) { return }
+            } finally { $nativeOwner.ReleaseHandle() }
             $chosen = $dlg.SelectedPath
         }
         finally {
@@ -2836,7 +3005,7 @@ function Show-MainWindow {
 
     $btnCopyUrl.Add_Click({
         try {
-            [System.Windows.Forms.Clipboard]::SetText($script:DownloadUrl)
+            [Windows.Clipboard]::SetText($script:DownloadUrl)
             & $writeLog ('최신 릴리스 주소 복사: {0}' -f $script:DownloadUrl)
             Show-Note "주소를 복사했습니다.`n브라우저에서 열고 Assets의 steamfix.exe 를 받으세요.`n`n$($script:DownloadUrl)" -Title '주소 복사됨'
         }
@@ -2873,7 +3042,7 @@ function Show-MainWindow {
     }
 
     $btnBackupDir.Add_Click({ & $openBackupDir })
-    $lblBackupPath.Add_LinkClicked({ & $openBackupDir })
+
 
     $btnCopy.Add_Click({
         if (-not $txtLaunch.Text) {
@@ -2892,7 +3061,7 @@ function Show-MainWindow {
                 $prefix = (New-LaunchString $script:GameDir) + ' '
                 $question = "계정 설정을 읽을 수 없어 앞에 넣을 부분만 복사합니다. Steam의 기존 실행 옵션을 확인하세요." +
                     [Environment]::NewLine + "빈 칸 또는 일반 게임 인수만 있으면 기존 내용을 유지하고 맨 앞에 붙여넣으세요. %command%나 기존 실행 파일 호출이 있으면 붙여넣지 마세요. 복사할까요?"
-                if (Confirm-Action -Text $question -Title '수동 복사') { [System.Windows.Forms.Clipboard]::SetText($prefix) }
+                if (Confirm-Action -Text $question -Title '수동 복사') { [Windows.Clipboard]::SetText($prefix) }
                 return
             }
             $text = (Read-LocalConfig $acc.LocalConfig).Text
@@ -2900,7 +3069,7 @@ function Show-MainWindow {
             if ($null -eq $existing) { throw 'Steam 계정의 실행 옵션을 읽을 수 없습니다.' }
             if (& $checkRecovery '수동 복사' $existing) { return }
             $copy = Merge-LaunchOptions -Existing $existing -SteamFixPart (New-LaunchString $script:GameDir)
-            [System.Windows.Forms.Clipboard]::SetText($copy)
+            [Windows.Clipboard]::SetText($copy)
         } catch {
             Show-Failure -Text '실행 옵션을 복사하지 않았습니다.' -Detail $_.Exception.Message
             return
@@ -3093,40 +3262,22 @@ function Show-MainWindow {
         }
     })
 
-    $lblFooter.Add_LinkClicked({ Start-Process $script:RepoUrl })
+    $lblFooter.Add_Click({ Start-Process $script:RepoUrl })
 
-    # 검사를 Shown 안에서 바로 돌리면 창이 다 그려지기 전에 UI 스레드가 막힌다.
-    # 한 박자 늦춰서 창이 먼저 뜨게 한다.
-    $startupTimer = New-Object System.Windows.Forms.Timer
-    $startupTimer.Interval = 120
-    $startupTimer.Add_Tick({ $startupTimer.Stop(); & $detect })
-
-    # 화면에 그려지기 전(Load)에 위치를 잡아야 창이 튀지 않는다. DPI 배율이 적용된
-    # 뒤의 실제 크기를 써야 하므로 $form.Size 가 아니라 Width/Height 를 읽는다.
-    $form.Add_Load({
-        $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-        if ($form.Height -gt $area.Height) {
-            $form.AutoScroll = $true
-            $form.Height = $area.Height
+    $form.Add_Loaded({
+        & $writeLog 'Steam과 Destiny 2 설치 상태를 확인합니다.'
+        & $detect
+        $form.UpdateLayout()
+        $form.Left = $area.Left + ($area.Width - $form.ActualWidth) / 2
+        $form.Top = $area.Top + ($area.Height - $form.ActualHeight) / 2
+    })
+    $form.Add_SizeChanged({
+        if ($form.IsLoaded -and $form.Top -ge $area.Top -and $form.Top -lt $area.Bottom -and
+            $form.Top + $form.ActualHeight -gt $area.Bottom) {
+            $form.Top = [Math]::Max($area.Top, $area.Bottom - $form.ActualHeight)
         }
-        $x = $area.X + [int](($area.Width  - $form.Width)  / 2)
-        $y = $area.Y + [int](($area.Height - $form.Height) / 2)
-        # 주 모니터보다 창이 큰 경우까지 감안해 화면 밖으로 밀리지 않게 한다.
-        if ($x -lt $area.X) { $x = $area.X }
-        if ($y -lt $area.Y) { $y = $area.Y }
-        $form.Location = New-Object System.Drawing.Point($x, $y)
     })
-
-    $form.Add_Shown({
-        $lblSteam.Text = 'Steam 설치 폴더 : 확인 중...'
-        $lblGame.Text  = 'Destiny 2 폴더  : 확인 중...'
-        $lblExe.Text   = 'steamfix.exe    : 확인 중...'
-        & $writeLog 'Steam과 Destiny 2 설치 상태를 확인합니다...'
-        $form.Refresh()
-        $startupTimer.Start()
-    })
-
-    [void]$form.ShowDialog()
+    [void](Show-WpfDialog $form)
 }
 
 # ---------------------------------------------------------------------------
@@ -3151,26 +3302,37 @@ if (-not $createdNew) {
     Hide-ConsoleWindow
     if (-not (Show-ExistingWindow -Title $script:WindowTitle)) {
         # 창을 찾지 못한 경우에만 알린다. 찾았으면 앞으로 띄우는 것으로 충분하다.
+        $message = '도우미가 이미 실행 중입니다. 작업 표시줄에서 기존 창을 선택해 주세요.'
         try {
-            Add-Type -AssemblyName System.Windows.Forms
-            Show-Note '도우미가 이미 실행 중입니다. 작업 표시줄에서 기존 창을 선택해 주세요.' -Title '중복 실행'
+            Initialize-Wpf
+            Show-Note $message -Title '중복 실행'
         }
-        catch { }
+        catch {
+            Add-Type -AssemblyName System.Windows.Forms
+            [void][Windows.Forms.MessageBox]::Show($message, '중복 실행', 'OK', 'Information')
+        }
     }
     return
 }
 
 try {
     Hide-ConsoleWindow
+    if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
+        throw '도우미 창은 STA 스레드에서 열 수 있습니다. Windows PowerShell을 -STA 옵션으로 다시 실행하세요.'
+    }
     Show-MainWindow
 }
 catch {
     # 콘솔을 숨긴 뒤라 오류 메시지가 갈 곳이 없다. 창으로 띄운다.
+    $detail = $_.Exception.Message
     try {
-        Add-Type -AssemblyName System.Windows.Forms
-        Show-Failure -Text '도우미를 시작하지 못했습니다.' -Detail $_.Exception.Message
+        Initialize-Wpf
+        Show-Failure -Text '도우미를 시작하지 못했습니다.' -Detail $detail
     }
-    catch { Write-Error $_ }
+    catch {
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][Windows.Forms.MessageBox]::Show(("도우미를 시작하지 못했습니다." + [Environment]::NewLine + $detail), '오류', 'OK', 'Error')
+    }
     exit 1
 }
 finally {

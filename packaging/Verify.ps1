@@ -1,7 +1,7 @@
 ﻿#Requires -PSEdition Desktop
 param(
     [string]$OutputDirectory,
-    [string]$Version = '1.0.5.0',
+    [string]$Version = '2.0.0.0',
     [switch]$SkipRootZipCheck
 )
 $ErrorActionPreference = 'Stop'
@@ -76,6 +76,87 @@ function Assert-EncodingAndEol {
     }
 
     Write-Host "OK: $Path ($EncodingMode, $EolMode)"
+}
+
+function Assert-AppIcon {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Icon file not found: $Path"
+    }
+    $fullPath = (Resolve-Path -LiteralPath $Path).Path
+    $bytes = [IO.File]::ReadAllBytes($fullPath)
+    if ($bytes.Length -lt 70) {
+        throw "Icon file is too small ($($bytes.Length) bytes): $Path"
+    }
+    $reserved = [BitConverter]::ToUInt16($bytes, 0)
+    $type = [BitConverter]::ToUInt16($bytes, 2)
+    $count = [BitConverter]::ToUInt16($bytes, 4)
+    if ($reserved -ne 0 -or $type -ne 1 -or $count -ne 4) {
+        throw "Invalid ICO header in '$Path' (reserved=$reserved, type=$type, count=$count; expected 0, 1, 4)."
+    }
+
+    Add-Type -AssemblyName System.Drawing
+    $sizes = New-Object System.Collections.Generic.List[int]
+    for ($i = 0; $i -lt $count; $i++) {
+        $off = 6 + (16 * $i)
+        $w = if ($bytes[$off] -eq 0) { 256 } else { [int]$bytes[$off] }
+        $h = if ($bytes[$off + 1] -eq 0) { 256 } else { [int]$bytes[$off + 1] }
+        $bpp = [BitConverter]::ToUInt16($bytes, $off + 6)
+        $imgLen = [BitConverter]::ToUInt32($bytes, $off + 8)
+        $imgOff = [BitConverter]::ToUInt32($bytes, $off + 12)
+        if ($w -ne $h) {
+            throw "ICO entry $i is not square (${w}x${h}) in '$Path'."
+        }
+        if ($bpp -ne 32) {
+            throw "ICO entry $i expected 32-bit ARGB, got $bpp-bit in '$Path'."
+        }
+        if ($imgLen -lt 8 -or ([long]$imgOff + [long]$imgLen) -gt $bytes.Length) {
+            throw "ICO entry $i has out-of-range payload (offset=$imgOff, length=$imgLen, file=$($bytes.Length))."
+        }
+        $isPng = ($bytes[$imgOff] -eq 0x89 -and $bytes[$imgOff + 1] -eq 0x50 -and $bytes[$imgOff + 2] -eq 0x4E -and $bytes[$imgOff + 3] -eq 0x47 -and
+                  $bytes[$imgOff + 4] -eq 0x0D -and $bytes[$imgOff + 5] -eq 0x0A -and $bytes[$imgOff + 6] -eq 0x1A -and $bytes[$imgOff + 7] -eq 0x0A)
+        if (-not $isPng) {
+            throw "ICO entry $i (${w}x${h}) is not PNG-encoded in '$Path'."
+        }
+        $pngBytes = New-Object byte[] ([int]$imgLen)
+        [Array]::Copy($bytes, [int]$imgOff, $pngBytes, 0, [int]$imgLen)
+        $ms = New-Object System.IO.MemoryStream(, $pngBytes)
+        $bmp = $null
+        try {
+            $bmp = New-Object System.Drawing.Bitmap($ms)
+            if ($bmp.Width -ne $w -or $bmp.Height -ne $h) {
+                throw "ICO entry $i decoded PNG dimensions ($($bmp.Width)x$($bmp.Height)) do not match directory entry (${w}x${h}) in '$Path'."
+            }
+            if ($bmp.PixelFormat -ne [System.Drawing.Imaging.PixelFormat]::Format32bppArgb) {
+                throw "ICO entry $i (${w}x${h}) expected PixelFormat Format32bppArgb, got $($bmp.PixelFormat) in '$Path'."
+            }
+            $cornerAlpha = $bmp.GetPixel(0, 0).A
+            if ($cornerAlpha -ne 0) {
+                throw "ICO entry $i (${w}x${h}) expected transparent corner alpha 0 at (0,0), got $cornerAlpha in '$Path'."
+            }
+        }
+        finally {
+            if ($null -ne $bmp) { $bmp.Dispose() }
+            $ms.Dispose()
+        }
+        $sizes.Add($w)
+    }
+
+    $sortedSizes = ($sizes | Sort-Object) -join ','
+    if ($sortedSizes -ne '16,32,48,256') {
+        throw "ICO expected resolutions 16,32,48,256; found '$sortedSizes' in '$Path'."
+    }
+
+    $icon = New-Object System.Drawing.Icon($fullPath)
+    try {
+        if ($icon.Width -le 0 -or $icon.Height -le 0) {
+            throw "System.Drawing.Icon loaded with invalid dimensions ($($icon.Width)x$($icon.Height)) from '$Path'."
+        }
+    }
+    finally {
+        $icon.Dispose()
+    }
+    Write-Host "OK: $Path (ICO header 0/1/4, decoded 32bpp ARGB PNGs $sortedSizes with alpha=0, System.Drawing.Icon loaded)"
 }
 
 function Assert-ZipArchive {
@@ -203,6 +284,7 @@ try {
     Assert-EncodingAndEol -Path (Join-Path $root 'README.md') -EncodingMode Utf8NoBom -EolMode LF
     Assert-EncodingAndEol -Path (Join-Path $root '.github\workflows\ci.yml') -EncodingMode Utf8NoBom -EolMode LF
     Assert-EncodingAndEol -Path (Join-Path $root '.github\workflows\release.yml') -EncodingMode Utf8NoBom -EolMode LF
+    Assert-AppIcon -Path (Join-Path $root 'packaging\app.ico')
 
     Write-Host '=== 3. Build.ps1 x2 idempotency and EXE verification ==='
     $buildScript = Join-Path $root 'packaging\Build.ps1'
@@ -225,6 +307,21 @@ try {
         throw "Unexpected FileVersion on built EXE: expected '$normalizedVersion', got '$($verInfo.FileVersion)'."
     }
     Write-Host "OK: D2SteamFixHelper.exe FileVersion = $($verInfo.FileVersion)"
+
+    Add-Type -AssemblyName System.Drawing
+    $associatedIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($exePath)
+    if ($null -eq $associatedIcon) {
+        throw "ExtractAssociatedIcon returned null for '$exePath'."
+    }
+    try {
+        if ($associatedIcon.Width -le 0 -or $associatedIcon.Height -le 0) {
+            throw "Extracted EXE icon has invalid dimensions ($($associatedIcon.Width)x$($associatedIcon.Height))."
+        }
+        Write-Host "OK: D2SteamFixHelper.exe associated icon extracted ($($associatedIcon.Width)x$($associatedIcon.Height))"
+    }
+    finally {
+        $associatedIcon.Dispose()
+    }
 
     $pSelf = Start-Process -FilePath $exePath -ArgumentList '-SelfTest' -Wait -PassThru
     if ($pSelf.ExitCode -ne 0) {
