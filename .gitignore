@@ -1,0 +1,7 @@
+dist/
+*.exe
+*.zip
+*.tmp
+*.bak
+*.recovery
+*.log

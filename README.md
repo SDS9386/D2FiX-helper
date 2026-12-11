@@ -1,5 +1,9 @@
 # D2SteamFix 한국어 설치 도우미
 
+[![Windows CI](https://github.com/SDS9386/D2FiX-helper/actions/workflows/ci.yml/badge.svg)](https://github.com/SDS9386/D2FiX-helper/actions/workflows/ci.yml)
+[![최신 릴리스](https://img.shields.io/github/v/release/SDS9386/D2FiX-helper?label=Release)](https://github.com/SDS9386/D2FiX-helper/releases/latest)
+[![MIT 라이선스](https://img.shields.io/github/license/SDS9386/D2FiX-helper?label=License)](LICENSE)
+
 Windows에서 Destiny 2에 D2SteamFix를 적용할 때 사용하는 한국어 도우미입니다. 게임 폴더를 찾고, 선택한 Steam 계정의 실행 옵션을 백업한 뒤 설정합니다. 게임에 적용되는 원본 도구(`steamfix.exe`)는 별도로 받습니다. [원본 D2SteamFix 릴리스](https://github.com/d2checkpoint-com/D2SteamFix/releases/latest)
 
 ## 받아서 실행하기
@@ -9,6 +13,8 @@ Windows에서 Destiny 2에 D2SteamFix를 적용할 때 사용하는 한국어 �
 3. 사용법은 창 상단의 `[사용법]` 버튼이나 `D2SteamFixHelper.exe -Guide`로 엽니다.
 
 ## 도우미 창에서 하는 일
+
+![D2SteamFix 한국어 설치 도우미 화면](assets/preview.png)
 
 `v2.0`은 데스티니 2 감성의 다크 테마 WPF 화면과 자체 기하학 엠블럼 내장 아이콘을 적용했습니다. 창은 상단 도구 모음(`다시 검사` · `업데이트 확인` · `사용법` · `작동 안 될 때`), 상단 상태 대시보드(상태 카드·계정 선택), 필요 시 표시되는 인라인 경고/복구 배너, 3단계 체크리스트, 접히는 작업 로그로 구성됩니다.
 
@@ -74,6 +80,8 @@ Windows에서 Destiny 2에 D2SteamFix를 적용할 때 사용하는 한국어 �
 
 | 경로 | 내용 |
 | --- | --- |
+| [.gitignore](.gitignore) | 로컬 빌드 산출물과 임시 파일 제외 규칙 |
+| [assets/](assets) | 도우미 화면 미리보기 |
 | [src/](src) | PowerShell 도우미, 소스 직접 실행용 BAT, 사용법 |
 | [packaging/](packaging) | EXE 실행기 소스와 EXE 빌드·검증 스크립트 |
 | [packaging/app.ico](packaging/app.ico) | EXE와 창에 내장되는 멀티 해상도 기하학 엠블럼 아이콘(16·32·48·256px) |

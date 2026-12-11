@@ -1,0 +1,31 @@
+name: 도우미 버그 제보
+description: 한국어 설치 도우미에서 발생한 문제를 알려 주세요.
+body:
+  - type: input
+    id: helper-version
+    attributes:
+      label: 도우미 버전
+      description: 도우미 창 왼쪽 위에 표시된 버전을 적어 주세요.
+      placeholder: v2.0.3
+    validations:
+      required: true
+  - type: input
+    id: windows-version
+    attributes:
+      label: Windows 버전
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 발생 상황 및 재현 순서
+      description: 어떤 버튼을 어떤 순서로 눌렀는지, 기대한 결과와 실제로 본 메시지를 적어 주세요.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: '도우미 [작동 안 될 때] 진단 정보'
+      description: 붙여넣기 전에 Steam 계정명·ID, 경로에 포함된 PC 사용자명 등 개인정보를 가려 주세요.
+      render: text
