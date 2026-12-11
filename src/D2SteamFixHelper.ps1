@@ -20,7 +20,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$script:AppVersion = '2.0.2'
+$script:AppVersion = '2.0.3'
 $script:HelperReleasesLatestUrl = 'https://github.com/SDS9386/D2FiX-helper/releases/latest'
 $script:AppId       = '1085660'
 $script:GameName    = 'Destiny 2'

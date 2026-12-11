@@ -107,19 +107,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $outDir = Join-Path $env:RUNNER_TEMP 'd2steamfix-release-build'
           $exePath = Join-Path $outDir 'D2SteamFixHelper.exe'
-          $builtZipPath = Join-Path $outDir 'D2SteamFix 설치도우미.zip'
-          $zipPath = Join-Path $outDir 'D2SteamFix.zip'
 
           if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
             throw "Built EXE not found: $exePath"
           }
-          if (-not (Test-Path -LiteralPath $builtZipPath -PathType Leaf)) {
-            throw "Built ZIP not found: $builtZipPath"
-          }
-          Copy-Item -LiteralPath $builtZipPath -Destination $zipPath -Force
 
           $exeSha = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToUpperInvariant()
-          $zipSha = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToUpperInvariant()
 
           $apiBase = if ([string]::IsNullOrWhiteSpace($env:GITHUB_API_URL)) { 'https://api.github.com' } else { $env:GITHUB_API_URL.TrimEnd('/') }
           $encodedTag = [Uri]::EscapeDataString($env:RELEASE_TAG)
@@ -179,7 +172,10 @@ jobs:
             }
 
             $releaseBody = if ($null -eq $release.body) { '' } else { [string]$release.body }
-            $requiredAssets = @('D2SteamFixHelper.exe', 'D2SteamFix.zip')
+            $requiredAssets = @('D2SteamFixHelper.exe')
+            if (@($release.assets).Count -gt $requiredAssets.Count) {
+              throw "Existing GitHub Release '$($env:RELEASE_TAG)' contains unexpected assets."
+            }
             $summaryLines = [System.Collections.Generic.List[string]]::new()
             $summaryLines.Add("## 기존 GitHub 릴리스 확인 ($($env:RELEASE_TAG))")
             $summaryLines.Add('')
@@ -187,7 +183,7 @@ jobs:
             $summaryLines.Add('| --- | --- | --- |')
 
             foreach ($assetName in $requiredAssets) {
-              $asset = @($release.assets) | Where-Object { $_.name -eq $assetName } | Select-Object -First 1
+              $asset = @($release.assets) | Where-Object { $_.name -ceq $assetName } | Select-Object -First 1
               if ($null -eq $asset) {
                 throw "Existing GitHub Release '$($env:RELEASE_TAG)' is missing required asset '$assetName'."
               }
@@ -214,10 +210,6 @@ jobs:
                 throw "Release body SHA-256 mismatch for '$assetName': body=$bodySha vs remote=$remoteSha"
               }
 
-              if ($assetName -eq 'D2SteamFix.zip' -and $remoteSha -ne $zipSha) {
-                throw "Remote D2SteamFix.zip SHA-256 ($remoteSha) does not match locally built deterministic ZIP SHA-256 ($zipSha)."
-              }
-
               Write-Host "Remote asset verified: $assetName | state=$($asset.state) | size=$($asset.size) | sha256=$remoteSha"
               $summaryLines.Add("| ``$assetName`` | $($asset.size) | ``$remoteSha`` |")
             }
@@ -233,13 +225,11 @@ jobs:
           }
 
           Write-Host "D2SteamFixHelper.exe SHA-256: $exeSha"
-          Write-Host "D2SteamFix.zip       SHA-256: $zipSha"
 
           $notes = @(
             '## 배포 파일 SHA-256'
             ''
             "- D2SteamFixHelper.exe — $exeSha"
-            "- D2SteamFix.zip — $zipSha"
           ) -join "`n"
           $notesPath = Join-Path $outDir 'release-notes.md'
           [IO.File]::WriteAllText($notesPath, $notes, [Text.UTF8Encoding]::new($false))
@@ -248,7 +238,7 @@ jobs:
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $notes -Encoding UTF8
           }
 
-          & gh release create $env:RELEASE_TAG $exePath $zipPath --title $env:RELEASE_TAG --notes-file $notesPath --verify-tag
+          & gh release create $env:RELEASE_TAG $exePath --title $env:RELEASE_TAG --notes-file $notesPath --verify-tag
           if ($LASTEXITCODE -ne 0) {
             throw "gh release create failed with exit code $LASTEXITCODE"
           }

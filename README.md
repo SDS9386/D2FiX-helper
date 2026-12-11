@@ -4,12 +4,9 @@ Windows에서 Destiny 2에 D2SteamFix를 적용할 때 사용하는 한국어 �
 
 ## 받아서 실행하기
 
-| 배포본 | 실행 방법 |
-| --- | --- |
-| [EXE 다운로드](https://github.com/SDS9386/D2FiX-helper/releases/latest/download/D2SteamFixHelper.exe) | `D2SteamFixHelper.exe`를 두 번 누릅니다. 사용법은 창 상단의 `[사용법]` 버튼이나 `D2SteamFixHelper.exe -Guide`로 열 수 있습니다. |
-| [BAT 포함 ZIP 다운로드](https://github.com/SDS9386/D2FiX-helper/releases/latest/download/D2SteamFix.zip) | 압축을 모두 풀고 폴더 안의 `D2SteamFix 설치도우미.bat`를 두 번 누릅니다. 같은 폴더에 사용법과 PowerShell 스크립트가 들어 있습니다. |
-
-단일 EXE는 실행할 때 `%LOCALAPPDATA%\D2SteamFixHelper\runtime\run-<GUID>`에 스크립트와 사용법을 임시 추출해 실행한 뒤 종료 시 정리하며, 비정상 종료로 남은 오래된 임시 폴더도 다음 실행 시 정리합니다. EXE는 코드 서명이 없어 Windows에서 ‘알 수 없는 게시자’ 또는 SmartScreen의 ‘Windows의 PC 보호’ 경고가 표시될 수 있습니다. 두 배포본의 SHA-256 값은 릴리스 설명에서 확인할 수 있습니다. [최신 릴리스](https://github.com/SDS9386/D2FiX-helper/releases/latest)
+1. 최신 릴리스에서 [D2SteamFixHelper.exe 다운로드](https://github.com/SDS9386/D2FiX-helper/releases/latest/download/D2SteamFixHelper.exe)를 선택합니다.
+2. 받은 파일의 SHA-256을 [릴리스 설명](https://github.com/SDS9386/D2FiX-helper/releases/latest)의 값과 비교한 뒤 파일을 더블클릭합니다. EXE는 코드 서명이 없어 SmartScreen이 ‘Windows의 PC 보호’를 표시할 수 있습니다. 이 경우 **추가 정보 → 실행**을 선택합니다.
+3. 사용법은 창 상단의 `[사용법]` 버튼이나 `D2SteamFixHelper.exe -Guide`로 엽니다.
 
 ## 도우미 창에서 하는 일
 
@@ -77,9 +74,8 @@ Windows에서 Destiny 2에 D2SteamFix를 적용할 때 사용하는 한국어 �
 
 | 경로 | 내용 |
 | --- | --- |
-| [D2SteamFix 설치도우미.zip](D2SteamFix%20설치도우미.zip) | 압축을 풀어 바로 실행할 수 있는 BAT·스크립트·사용법 배포 ZIP |
-| [src/](src) | PowerShell 도우미, BAT 실행 파일, 사용법 |
-| [packaging/](packaging) | EXE 실행기 소스와 EXE·ZIP 빌드·검증 스크립트 |
+| [src/](src) | PowerShell 도우미, 소스 직접 실행용 BAT, 사용법 |
+| [packaging/](packaging) | EXE 실행기 소스와 EXE 빌드·검증 스크립트 |
 | [packaging/app.ico](packaging/app.ico) | EXE와 창에 내장되는 멀티 해상도 기하학 엠블럼 아이콘(16·32·48·256px) |
 | [.github/workflows/](.github/workflows) | Windows 자동 검증(CI) 및 릴리스 워크플로 |
 | [개발 메모](src/개발.md) | 빌드 방법, 자체 검사, VDF 파서 설명 |

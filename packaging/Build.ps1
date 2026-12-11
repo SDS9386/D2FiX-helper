@@ -1,7 +1,7 @@
 ﻿#Requires -PSEdition Desktop
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
-    [string]$Version = '2.0.2.0'
+    [string]$Version = '2.0.3.0'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -64,48 +64,4 @@ using System.Reflection;
 }
 finally {
     Remove-Item -LiteralPath $assemblyInfoPath -Force -ErrorAction SilentlyContinue
-}
-
-Add-Type -AssemblyName System.IO.Compression
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$zipPath = Join-Path $out 'D2SteamFix 설치도우미.zip'
-$zipTemp = Join-Path $out ('D2SteamFix 설치도우미.' + [guid]::NewGuid().ToString('N') + '.zip.tmp')
-$fixedTimestamp = [DateTimeOffset]::new(2026, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
-$zip = $null
-try {
-    $zip = [IO.Compression.ZipFile]::Open($zipTemp, [IO.Compression.ZipArchiveMode]::Create, [Text.Encoding]::UTF8)
-    try {
-        foreach ($name in 'D2SteamFix 설치도우미.bat','D2SteamFixHelper.ps1','사용법 (필독).txt') {
-            $sourceFile = Join-Path "$root\src" $name
-            $entry = $zip.CreateEntry("D2SteamFix 설치도우미/$name", [IO.Compression.CompressionLevel]::Optimal)
-            $entry.LastWriteTime = $fixedTimestamp
-            $inputStream = [IO.File]::OpenRead($sourceFile)
-            try {
-                $entryStream = $entry.Open()
-                try {
-                    $inputStream.CopyTo($entryStream)
-                }
-                finally {
-                    $entryStream.Dispose()
-                }
-            }
-            finally {
-                $inputStream.Dispose()
-            }
-        }
-    }
-    finally {
-        $zip.Dispose()
-        $zip = $null
-    }
-    if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
-        [IO.File]::Replace($zipTemp, $zipPath, [System.Management.Automation.Language.NullString]::Value)
-    }
-    else {
-        [IO.File]::Move($zipTemp, $zipPath)
-    }
-}
-catch {
-    Remove-Item -LiteralPath $zipTemp -Force -ErrorAction SilentlyContinue
-    throw
 }

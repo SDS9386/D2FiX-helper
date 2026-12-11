@@ -1,8 +1,7 @@
 ﻿#Requires -PSEdition Desktop
 param(
     [string]$OutputDirectory,
-    [string]$Version = '2.0.2.0',
-    [switch]$SkipRootZipCheck
+    [string]$Version = '2.0.3.0'
 )
 $ErrorActionPreference = 'Stop'
 
@@ -176,99 +175,6 @@ function Assert-AppIcon {
     Write-Host "OK: $Path (ICO header 0/1/4, decoded 32bpp ARGB PNGs $sortedSizes with alpha=0, System.Drawing.Icon loaded)"
 }
 
-function Assert-ZipArchive {
-    param(
-        [string]$ZipPath,
-        [string]$SrcDir,
-        [string]$Label
-    )
-    Add-Type -AssemblyName System.IO.Compression
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-
-    $fullZipPath = (Resolve-Path -LiteralPath $ZipPath).Path
-    $bytes = [IO.File]::ReadAllBytes($fullZipPath)
-
-    $eocdOffset = -1
-    $minOffset = [Math]::Max(0, $bytes.Length - 65557)
-    for ($i = $bytes.Length - 22; $i -ge $minOffset; $i--) {
-        if ($bytes[$i] -eq 0x50 -and $bytes[$i + 1] -eq 0x4B -and $bytes[$i + 2] -eq 0x05 -and $bytes[$i + 3] -eq 0x06) {
-            $commentLen = [BitConverter]::ToUInt16($bytes, $i + 20)
-            if ($i + 22 + $commentLen -eq $bytes.Length) {
-                $eocdOffset = $i
-                break
-            }
-        }
-    }
-    if ($eocdOffset -lt 0) { throw "[$Label] Valid ZIP EOCD record not found." }
-
-    $entryCount = [BitConverter]::ToUInt16($bytes, $eocdOffset + 10)
-    $cdOffset = [BitConverter]::ToUInt32($bytes, $eocdOffset + 16)
-    if ($entryCount -ne 3) {
-        throw "[$Label] Expected exactly 3 ZIP entries in EOCD, found $entryCount."
-    }
-
-    $cursor = [int]$cdOffset
-    for ($idx = 0; $idx -lt $entryCount; $idx++) {
-        if ($bytes[$cursor] -ne 0x50 -or $bytes[$cursor + 1] -ne 0x4B -or $bytes[$cursor + 2] -ne 0x01 -or $bytes[$cursor + 3] -ne 0x02) {
-            throw "[$Label] Invalid Central Directory Header signature at offset $cursor."
-        }
-        $cdFlags = [BitConverter]::ToUInt16($bytes, $cursor + 8)
-        $nameLen = [BitConverter]::ToUInt16($bytes, $cursor + 28)
-        $extraLen = [BitConverter]::ToUInt16($bytes, $cursor + 30)
-        $commentLen = [BitConverter]::ToUInt16($bytes, $cursor + 32)
-        $lfhOffset = [int][BitConverter]::ToUInt32($bytes, $cursor + 42)
-        $entryName = [Text.Encoding]::UTF8.GetString($bytes, $cursor + 46, $nameLen)
-
-        if (($cdFlags -band 0x0800) -eq 0) {
-            throw "[$Label] Central Directory Header missing UTF-8 flag (0x0800) for '$entryName' (flags=0x$($cdFlags.ToString('X4')))."
-        }
-        if ($bytes[$lfhOffset] -ne 0x50 -or $bytes[$lfhOffset + 1] -ne 0x4B -or $bytes[$lfhOffset + 2] -ne 0x03 -or $bytes[$lfhOffset + 3] -ne 0x04) {
-            throw "[$Label] Invalid Local File Header signature at offset $lfhOffset for '$entryName'."
-        }
-        $lfhFlags = [BitConverter]::ToUInt16($bytes, $lfhOffset + 6)
-        if (($lfhFlags -band 0x0800) -eq 0) {
-            throw "[$Label] Local File Header missing UTF-8 flag (0x0800) for '$entryName' (flags=0x$($lfhFlags.ToString('X4')))."
-        }
-        $cursor += 46 + $nameLen + $extraLen + $commentLen
-    }
-
-    $expectedNames = @(
-        'D2SteamFix 설치도우미.bat',
-        'D2SteamFixHelper.ps1',
-        '사용법 (필독).txt'
-    )
-    $sha = [Security.Cryptography.SHA256]::Create()
-    $zip = [IO.Compression.ZipFile]::OpenRead($fullZipPath)
-    try {
-        if ($zip.Entries.Count -ne 3) {
-            throw "[$Label] Expected 3 entries in ZipArchive, found $($zip.Entries.Count)."
-        }
-        foreach ($name in $expectedNames) {
-            $fullEntryName = "D2SteamFix 설치도우미/$name"
-            $entry = $zip.GetEntry($fullEntryName)
-            if ($null -eq $entry) {
-                throw "[$Label] Missing expected ZIP entry: $fullEntryName"
-            }
-            $stream = $entry.Open()
-            try {
-                $entryHash = ([BitConverter]::ToString($sha.ComputeHash($stream))).Replace('-', '')
-            }
-            finally {
-                $stream.Dispose()
-            }
-            $srcHash = (Get-FileHash -LiteralPath (Join-Path $SrcDir $name) -Algorithm SHA256).Hash
-            if ($entryHash -ne $srcHash) {
-                throw "[$Label] SHA-256 mismatch for '$fullEntryName': zip=$entryHash vs src=$srcHash"
-            }
-        }
-    }
-    finally {
-        $zip.Dispose()
-        $sha.Dispose()
-    }
-    Write-Host "OK: [$Label] 3 entries, all LFH/CDH 0x0800, inner SHA-256 matched."
-}
-
 $root = Split-Path $PSScriptRoot
 $normalizedVersion = Resolve-NormalizedVersion -RawVersion $Version
 $ownBuildDir = [string]::IsNullOrWhiteSpace($OutputDirectory)
@@ -305,18 +211,15 @@ try {
 
     Write-Host '=== 3. Build.ps1 x2 idempotency and EXE verification ==='
     $buildScript = Join-Path $root 'packaging\Build.ps1'
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $buildScript -OutputDirectory $buildDir -Version $normalizedVersion
-    if ($LASTEXITCODE -ne 0) { throw "First Build.ps1 run failed with exit code $LASTEXITCODE" }
-    $builtZipPath = Join-Path $buildDir 'D2SteamFix 설치도우미.zip'
-    $hash1 = (Get-FileHash -LiteralPath $builtZipPath -Algorithm SHA256).Hash
-
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $buildScript -OutputDirectory $buildDir -Version $normalizedVersion
-    if ($LASTEXITCODE -ne 0) { throw "Second Build.ps1 run failed with exit code $LASTEXITCODE" }
-    $hash2 = (Get-FileHash -LiteralPath $builtZipPath -Algorithm SHA256).Hash
-    if ($hash1 -ne $hash2) {
-        throw "Build.ps1 is not deterministic across consecutive runs: $hash1 vs $hash2"
+    foreach ($run in 1..2) {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $buildScript -OutputDirectory $buildDir -Version $normalizedVersion
+        if ($LASTEXITCODE -ne 0) { throw "Build.ps1 run $run failed with exit code $LASTEXITCODE" }
+        $items = @(Get-ChildItem -LiteralPath $buildDir -Force)
+        if ($items.Count -ne 1 -or $items[0].PSIsContainer -or $items[0].Name -cne 'D2SteamFixHelper.exe') {
+            throw "Expected only D2SteamFixHelper.exe after build $run. Found: $($items.Name -join ', ')"
+        }
+        Write-Host "OK: Build $run produced only D2SteamFixHelper.exe"
     }
-    Write-Host "OK: Build.ps1 idempotent ZIP SHA-256 = $hash1"
 
     $exePath = Join-Path $buildDir 'D2SteamFixHelper.exe'
     $verInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
@@ -353,25 +256,8 @@ try {
     }
     Write-Host 'OK: D2SteamFixHelper.exe -InvalidFlag exited 2'
 
-    Write-Host '=== 4. ZIP structure and SHA-256 verification ==='
-    $srcDir = Join-Path $root 'src'
-    Assert-ZipArchive -ZipPath $builtZipPath -SrcDir $srcDir -Label 'Built ZIP'
-
-    if (-not $SkipRootZipCheck) {
-        $repoZipPath = Join-Path $root 'D2SteamFix 설치도우미.zip'
-        Assert-ZipArchive -ZipPath $repoZipPath -SrcDir $srcDir -Label 'Root ZIP'
-        $repoZipHash = (Get-FileHash -LiteralPath $repoZipPath -Algorithm SHA256).Hash
-        if ($repoZipHash -ne $hash1) {
-            throw "Root ZIP SHA-256 ($repoZipHash) does not match deterministic Build.ps1 ZIP SHA-256 ($hash1)."
-        }
-        Write-Host "OK: Root ZIP SHA-256 matches deterministic Build.ps1 output ($repoZipHash)"
-    }
-    else {
-        Write-Host 'SKIP: Root ZIP comparison skipped (-SkipRootZipCheck).'
-    }
-
-    Write-Host '=== 5. BAT launcher cmd.exe regression test ==='
-    $srcBat = Join-Path $srcDir 'D2SteamFix 설치도우미.bat'
+    Write-Host '=== 4. BAT launcher cmd.exe regression test ==='
+    $srcBat = Join-Path $root 'src\D2SteamFix 설치도우미.bat'
     $stubScript = @(
         'param()'
         '$marker = Join-Path $PSScriptRoot ''marker.txt'''
