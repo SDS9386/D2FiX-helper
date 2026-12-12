@@ -54,7 +54,9 @@ internal static class Launcher
                 var info = new ProcessStartInfo
                 {
                     FileName = Path.Combine(system, @"WindowsPowerShell\v1.0\powershell.exe"),
-                    Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File \"" + script + "\"" + (selfTest ? " -SelfTest" : ""),
+                    Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File \"" + script + "\"" +
+                        " -HelperVersion " + Assembly.GetExecutingAssembly().GetName().Version +
+                        (selfTest ? " -SelfTest" : ""),
                     WorkingDirectory = system,
                     UseShellExecute = false,
                     CreateNoWindow = true

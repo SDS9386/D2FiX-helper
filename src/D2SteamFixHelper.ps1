@@ -15,12 +15,14 @@
 #>
 [CmdletBinding()]
 param(
-    [switch]$SelfTest
+    [switch]$SelfTest,
+    [version]$HelperVersion = '2.0.4'
 )
 
 $ErrorActionPreference = 'Stop'
 
-$script:AppVersion = '2.0.3'
+# EXE는 빌드 버전을 전달한다. 리비전이 0이면 릴리스 태그처럼 세 자리로 표시한다.
+$script:AppVersion = if ($HelperVersion.Revision -eq 0) { $HelperVersion.ToString(3) } else { $HelperVersion.ToString() }
 $script:HelperReleasesLatestUrl = 'https://github.com/SDS9386/D2FiX-helper/releases/latest'
 $script:AppId       = '1085660'
 $script:GameName    = 'Destiny 2'
@@ -34,6 +36,7 @@ $script:DownloadUrl = 'https://github.com/d2checkpoint-com/D2SteamFix/releases/l
 # 위치는 3단계 아래에 그대로 표시하고 눌러서 열 수 있게 해 두었다.
 $script:StateDir     = Join-Path $env:LOCALAPPDATA 'D2SteamFixHelper'
 $script:SettingsPath = Join-Path $script:StateDir 'settings.json'
+$script:UsageFile    = [IO.Path]::Combine($PSScriptRoot, '사용법 (필독).txt')
 $script:BackupKeep   = 20   # 보관할 백업 개수 (1개당 약 250KB)
 $script:WindowTitle  = 'D2SteamFix 한국어 설치 도우미'
 $script:MutexName    = 'Local\D2SteamFixHelperKR-SingleInstance'
@@ -74,7 +77,7 @@ function Get-ReleaseRedirectLocation {
 }
 
 function Get-LatestReleaseVersion {
-    param([int]$TimeoutMs = 5000)
+    param([int]$TimeoutMs = 5000, [hashtable]$Check)
     $result = [pscustomobject]@{ Ok = $false; Tag = ''; Version = ''; Url = ''; Error = '' }
     try {
         $protocol = [Net.ServicePointManager]::SecurityProtocol
@@ -87,6 +90,11 @@ function Get-LatestReleaseVersion {
             $request.Method = $method
             $request.UserAgent = "D2SteamFixHelper/$script:AppVersion"
             $request.Timeout = $TimeoutMs
+            # 창을 닫는 시점이 요청 생성 전이거나 HEAD에서 GET으로 전환되는 중일 수 있다.
+            if ($null -ne $Check) {
+                $Check.Request = $request
+                if ($Check.Cancelled) { return $result }
+            }
             try { $response = $request.GetResponse() }
             catch [Net.WebException] {
                 $errorResponse = $_.Exception.Response
@@ -172,34 +180,20 @@ function Read-VdfToken {
     return @{ Type = 'str'; Value = $Text.Substring($start, $Cur.i - $start); Start = $start; End = $Cur.i }
 }
 
-# 하위 블록의 끝(짝이 맞는 '}')만 찾는다. 안쪽 내용을 토큰으로 만들지 않기
-# 때문에 250KB짜리 localconfig.vdf 에서도 충분히 빠르다.
+# 문서 검증과 블록 탐색이 같은 토큰 경계를 사용해야 http:// 같은 값 안의 //를
+# 주석으로 오인해 뒤따르는 앱 블록을 건너뛰지 않는다.
+$script:VdfTokenPattern = [regex]'\G(?:\s+|//[^\n]*|"(?:[^"\\]|\\[\s\S])*"|[{}]|[^\s{}"]+)'
+
 function Find-VdfBlockEnd {
     param([string]$Text, [int]$Start, [int]$End)
 
-    $i = $Start
     $depth = 1
-    while ($i -lt $End) {
-        $c = $Text[$i]
-        if ($c -eq '"') {
-            $i++
-            while ($i -lt $End) {
-                $ch = $Text[$i]
-                if ($ch -eq '\') { $i += 2; continue }
-                $i++
-                if ($ch -eq '"') { break }
-            }
-            continue
-        }
-        if ($c -eq '/' -and ($i + 1) -lt $End -and $Text[$i + 1] -eq '/') {
-            while ($i -lt $End -and $Text[$i] -ne "`n") { $i++ }
-            continue
-        }
-        $i++
-        if ($c -eq '{') { $depth++; continue }
-        if ($c -eq '}') {
+    for ($token = $script:VdfTokenPattern.Match($Text, $Start, $End - $Start); $token.Success; $token = $token.NextMatch()) {
+        $first = $Text[$token.Index]
+        if ($first -eq '{') { $depth++ }
+        elseif ($first -eq '}') {
             $depth--
-            if ($depth -eq 0) { return ($i - 1) }
+            if ($depth -eq 0) { return $token.Index }
         }
     }
     return $End
@@ -255,7 +249,7 @@ function Find-VdfBlock {
     foreach ($key in $Path) {
         $found = $null
         foreach ($e in (Get-VdfEntries -Text $Text -Start $start -End $end)) {
-            if ($e.Key -eq $key) {
+            if ([string]::Equals($e.Key, $key, 'OrdinalIgnoreCase')) {
                 if ($found) { throw "VDF 키 중복: $key" }
                 $found = $e
             }
@@ -361,7 +355,8 @@ function Get-SteamLibraries {
                     if ($entry.Kind -ne 'block') { continue }
                     foreach ($child in (Get-VdfEntries -Text $text -Start $entry.ContentStart -End $entry.ContentEnd)) {
                         if ($child.Kind -eq 'value' -and [string]::Equals($child.Key, 'path', 'OrdinalIgnoreCase')) {
-                            if ($child.Value -and (Test-Path -LiteralPath $child.Value -PathType Container)) { & $addLib $child.Value }
+                            # 분리된 드라이브나 잘못된 항목 하나 때문에 뒤의 라이브러리까지 놓치지 않는다.
+                            if ([IO.Directory]::Exists($child.Value)) { & $addLib $child.Value }
                         }
                     }
                 }
@@ -429,7 +424,8 @@ function Get-Destiny2Path {
 function Test-GameFilesPresent {
     param([string]$GameDir)
     if (-not $GameDir) { return $false }
-    return (Test-Path -PathType Leaf -LiteralPath (Join-Path $GameDir 'destiny2.exe'))
+    try { return [IO.File]::Exists([IO.Path]::Combine($GameDir, 'destiny2.exe')) }
+    catch { return $false }
 }
 
 # steamfix 는 자기 옆에 steamfix.log 와 steamfix.dat 를 만든다. 그 폴더에 쓰기 권한이
@@ -552,7 +548,7 @@ function Get-SteamAccounts {
 
 function New-LaunchString {
     param([string]$GameDir)
-    '"' + (Join-Path $GameDir $script:ExeName) + '" %command%'
+    '"' + [IO.Path]::Combine($GameDir, $script:ExeName) + '" %command%'
 }
 
 # 실행 옵션에 적힌 실행 파일 경로만 뽑아낸다.
@@ -574,7 +570,8 @@ function Get-LaunchOptionExePath {
 
 function Get-LaunchEntry {
     param([string]$Text, $Block)
-    $entries = @(Get-VdfEntries $Text $Block.ContentStart $Block.ContentEnd | Where-Object Key -eq 'LaunchOptions')
+    $entries = @(Get-VdfEntries $Text $Block.ContentStart $Block.ContentEnd |
+        Where-Object { [string]::Equals($_.Key, 'LaunchOptions', 'OrdinalIgnoreCase') })
     if ($entries.Count -gt 1) { throw 'VDF 키 중복: LaunchOptions' }
     if ($entries.Count -and $entries[0].Kind -ne 'value') { throw 'LaunchOptions 값 형식 오류' }
     if ($entries.Count) { return $entries[0] }
@@ -600,11 +597,10 @@ function Get-LaunchOptions {
 # 편집할 앱 이외의 블록도 포함해 키/값의 짝, 따옴표, 중괄호를 확인한다.
 function Assert-VdfDocument {
     param([string]$Text)
-    $pattern = [regex]'\G(?:\s+|//[^\n]*|"(?:[^"\\]|\\[\s\S])*"|[{}]|[^\s{}"]+)'
     $depth = 0
     $wantKey = $true
     $offset = 0
-    for ($token = $pattern.Match($Text); $token.Success; $token = $token.NextMatch()) {
+    for ($token = $script:VdfTokenPattern.Match($Text); $token.Success; $token = $token.NextMatch()) {
         $offset += $token.Length
         $first = $token.Value[0]
         if ([char]::IsWhiteSpace($first) -or $token.Value.StartsWith('//')) { continue }
@@ -653,12 +649,13 @@ function Set-LaunchOptionsText {
     $appBlock = Find-VdfBlock $Text @($script:AppId) $apps.ContentStart $apps.ContentEnd
 
     $encoded = ConvertTo-VdfString -Value $NewValue
+    $newline = if ($Text.Contains("`n") -and -not $Text.Contains("`r`n")) { "`n" } else { "`r`n" }
 
     if ($null -eq $appBlock) {
-        $insert = "`r`n" + ("`t" * 5) + '"' + $script:AppId + '"' +
-                  "`r`n" + ("`t" * 5) + '{' +
-                  "`r`n" + ("`t" * 6) + '"LaunchOptions"' + "`t`t" + $encoded +
-                  "`r`n" + ("`t" * 5) + '}'
+        $insert = $newline + ("`t" * 5) + '"' + $script:AppId + '"' +
+                  $newline + ("`t" * 5) + '{' +
+                  $newline + ("`t" * 6) + '"LaunchOptions"' + "`t`t" + $encoded +
+                  $newline + ("`t" * 5) + '}'
         return $Text.Insert($apps.ContentStart, $insert)
     }
 
@@ -668,7 +665,7 @@ function Set-LaunchOptionsText {
         return $Text.Substring(0, $launchEntry.ValueStart) + $encoded + $Text.Substring($launchEntry.ValueEnd)
     }
 
-    $insert = "`r`n" + ("`t" * 6) + '"LaunchOptions"' + "`t`t" + $encoded
+    $insert = $newline + ("`t" * 6) + '"LaunchOptions"' + "`t`t" + $encoded
     return $Text.Insert($appBlock.ContentStart, $insert)
 }
 
@@ -678,7 +675,8 @@ function Get-SteamFixWrapper {
     $match = [regex]::Match($Options, '^\s*(?:"(?<exe>[^"]+)"|(?<exe>[^\s"]+))\s+%command%(?:\s|$)', 'IgnoreCase')
     if (-not $match.Success) { return }
     $exe = $match.Groups['exe'].Value
-    if ($exe -notmatch '^(?:[A-Z]:[\\/]|[\\/]{2})' -or ($exe -split '[\\/]')[-1] -ine 'steamfix.exe') { return }
+    if ($exe -notmatch '^(?:[A-Z]:[\\/]|[\\/]{2})' -or
+        -not [string]::Equals(($exe -split '[\\/]')[-1], $script:ExeName, 'OrdinalIgnoreCase')) { return }
     return [pscustomobject]@{ Exe = $exe; Arguments = $Options.Substring($match.Length) }
 }
 
@@ -687,7 +685,7 @@ function Get-ApplyRecoveryAction {
     $wrapper = Get-SteamFixWrapper $Existing
     if ($wrapper) {
         try {
-            if ([IO.Path]::GetFullPath($wrapper.Exe) -ine [IO.Path]::GetFullPath($TargetExe)) { return '경로 변경' }
+            if (-not [string]::Equals([IO.Path]::GetFullPath($wrapper.Exe), [IO.Path]::GetFullPath($TargetExe), 'OrdinalIgnoreCase')) { return '경로 변경' }
         } catch { return '경로 변경' }
     }
     return '설정 적용'
@@ -708,25 +706,34 @@ function Merge-LaunchOptions {
             }
         }
     }
-    if ($arguments -match '%command%') { throw '기존 실행 옵션에 별도의 %command% 호출이 있어 자동으로 병합할 수 없습니다. Steam 속성에서 기존 호출을 확인하세요.' }
-    if ($arguments.Length) { return $SteamFixPart + ' ' + $arguments }
+    return Join-LaunchArguments $SteamFixPart $arguments
+}
+
+function Join-LaunchArguments {
+    param([string]$SteamFixPart, [string]$Arguments)
+    if ($Arguments -match '%command%') { throw '기존 실행 옵션에 별도의 %command% 호출이 있어 자동으로 병합할 수 없습니다. Steam 속성에서 기존 호출을 확인하세요.' }
+    if ($Arguments.Length) { return $SteamFixPart + ' ' + $Arguments }
     return $SteamFixPart
 }
 
 function Remove-SteamFixFromOptions {
     param([string]$Existing)
     $wrapper = Get-SteamFixWrapper $Existing
-    if ($wrapper) { return $wrapper.Arguments }
-    return $Existing
+    if (-not $wrapper) { return $Existing }
+    if (Get-SteamFixWrapper $wrapper.Arguments) {
+        throw 'steamfix.exe 호출이 여러 개 있습니다. Steam 속성에서 각 실행 경로와 복구 파일을 먼저 확인해 주세요.'
+    }
+    return $wrapper.Arguments
 }
 
 # 백업은 그냥 두면 한없이 쌓인다. 한 개가 250KB 쯤 되므로 최근 것만 남긴다.
 function Remove-OldBackup {
-    param([string]$Dir, [int]$Keep = 20)
+    param([string]$Dir, [int]$Keep = 20, [string]$ProtectedPath)
 
     if (-not (Test-Path -LiteralPath $Dir)) { return 0 }
+    # 시스템 시계가 과거로 조정됐어도 방금 만든 백업을 가장 먼저 보관한다.
     $files = @(Get-ChildItem -LiteralPath $Dir -Filter 'localconfig-*.vdf.bak' -File -ErrorAction SilentlyContinue |
-               Sort-Object LastWriteTime -Descending)
+               Sort-Object { [string]::Equals($_.FullName, $ProtectedPath, 'OrdinalIgnoreCase') }, LastWriteTimeUtc -Descending)
     $old = @($files | Select-Object -Skip $Keep)
     $removed = 0
     foreach ($f in $old) {
@@ -792,7 +799,7 @@ function Save-LocalConfig {
         Remove-Item -LiteralPath $temp, $pending -Force -ErrorAction SilentlyContinue
     }
 
-    $removed = Remove-OldBackup -Dir $script:StateDir -Keep $script:BackupKeep
+    $removed = Remove-OldBackup -Dir $script:StateDir -Keep $script:BackupKeep -ProtectedPath $backup
     return [pscustomobject]@{ Changed = $true; Path = $backup; Removed = $removed }
 }
 
@@ -961,7 +968,7 @@ function Get-DiagnosticReport {
 function Test-DownloadMarker {
     param([string]$Path)
 
-    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return $false }
+    if (-not $Path) { return $false }
     try {
         $zone = Get-Item -LiteralPath $Path -Stream 'Zone.Identifier' -ErrorAction Stop
         return ($null -ne $zone)
@@ -1026,11 +1033,12 @@ function Get-ExitCodeHint {
 # v1.1.0부터 직접 실행은 복구 모드다. 진단에서 실행하거나 강제 종료하지 않는다.
 function Test-SteamFixFile {
     param([string]$GameDir)
-    $result = [pscustomobject]@{ Checked = $false; Blocked = $null; Note = $null }
+    $result = [pscustomobject]@{ Checked = $false; Blocked = $null; Note = $null; File = $null }
     if (-not $GameDir) { return $result }
     $result.Checked = $true
-    $exe = Join-Path $GameDir $script:ExeName
-    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+    $exe = [IO.Path]::Combine($GameDir, $script:ExeName)
+    $result.File = [IO.FileInfo]::new($exe)
+    if (-not $result.File.Exists) {
         $result.Blocked = 'steamfix.exe 가 없습니다. 최신 공식 릴리스에서 받아 주세요.'
     }
     elseif (-not (Test-IsExecutable -Path $exe)) {
@@ -1056,7 +1064,7 @@ function Get-ConfiguredSteamFix {
                elseif (-not $header) { 'MZ 헤더를 확인할 수 없습니다.' }
                else { 'MZ 헤더 확인' }
     $hasLog = if ($log) { try { [IO.File]::Exists($log) } catch { $false } } else { $false }
-    return [pscustomobject]@{ Exe = $wrapper.Exe; ValidHeader = $header; Message = $message
+    return [pscustomobject]@{ Exe = $wrapper.Exe; Arguments = $wrapper.Arguments; ValidHeader = $header; Message = $message
         LogPath = $log; HasLog = $hasLog }
 }
 
@@ -1164,10 +1172,15 @@ function Stop-SteamClient {
 }
 
 function Get-Settings {
-    if (Test-Path -LiteralPath $script:SettingsPath) {
-        try { return (Get-Content -LiteralPath $script:SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
-    }
-    return $null
+    if (-not [IO.File]::Exists($script:SettingsPath)) { return $null }
+    try {
+        $settings = [IO.File]::ReadAllText($script:SettingsPath) | ConvertFrom-Json
+        if ($settings -isnot [pscustomobject] -or $settings.GameDir -isnot [string] -or
+            $settings.GameDir -notmatch '^(?:[a-z]:[\\/]|[\\/]{2})' -or
+            $settings.GameDir.IndexOfAny([IO.Path]::GetInvalidPathChars()) -ge 0) { return $null }
+        $settings.GameDir = [IO.Path]::GetFullPath($settings.GameDir)
+        return $settings
+    } catch { return $null }
 }
 
 function Save-Settings {
@@ -1226,6 +1239,7 @@ function Invoke-SelfTest {
 
     $script:tPass = 0
     $script:tFail = 0
+    Assert-Equal 0 (Compare-HelperVersion $script:AppVersion $HelperVersion.ToString()) "실행 버전과 업데이트 비교 버전 일치 ($script:AppVersion)"
     foreach ($case in @(
         @('1.0.5','2.0.0',-1), @('v2.0.0','2.0.0',0), @('2.0.0','2.0.1',-1),
         @('2.0.2','2.0.10',-1), @('2.1.0','2.0.9',1), @('2.000','2',0)
@@ -1284,7 +1298,10 @@ function Invoke-SelfTest {
         function Test-SteamFixFile { return [pscustomobject]@{ Checked = $true; Blocked = 'steamfix.exe 없음' } }
         function Get-RecoveryFiles { if ($fixture.Recovery) { 'C:\fixture\steamfix.dat' } }
         function Get-RunningDestinyFixProcesses {}
-        function Get-LatestReleaseVersion { return [pscustomobject]@{ Ok = $true; Version = '2.1.0'; Url = 'https://example.invalid' } }
+        function Get-LatestReleaseVersion {
+            $nextVersion = '{0}.0.0' -f (([version]$script:AppVersion).Major + 1)
+            return [pscustomobject]@{ Ok = $true; Version = $nextVersion; Url = 'https://example.invalid' }
+        }
         function Wait-UpdateCheck {
             $watch = [Diagnostics.Stopwatch]::StartNew()
             while ($ui.UpdateCheckRunning -and $watch.Elapsed.TotalSeconds -lt 10) {
@@ -1300,6 +1317,7 @@ function Invoke-SelfTest {
             try {
                 & $refreshCurrent
                 Assert-Equal '1단계 필요 — 설치 경로 확인' $lblStatus.Text '빈 게임 폴더는 경로 확인 우선'
+                Assert-Equal $false $btnCopy.IsEnabled '빈 게임 폴더에서는 수동 복사 비활성화'
                 $fixture.Game = $true
                 $steam = $script:SteamPath
                 $script:SteamPath = $null
@@ -1308,33 +1326,49 @@ function Invoke-SelfTest {
                 $fixture.Recovery = $true
                 & $refreshCurrent
                 Assert-Equal $true ($lblStatus.Text -like '권한 복구 필요*') '복구 차단은 경로 확인보다 우선'
+                Assert-Equal $false ($btnApply.IsEnabled -or $btnCopy.IsEnabled -or $btnRemove.IsEnabled) '복구 중에는 실행 옵션 작업 비활성화'
                 $fixture.Recovery = $false
                 $script:SteamPath = $steam
                 & $refreshCurrent
                 Assert-Equal $true ($lblStatus.Text -like '2단계 필요*') '경로 확인 후 실행 파일 준비 안내'
-                function Test-SteamFixFile { return [pscustomobject]@{ Checked = $true; Blocked = '' } }
-                $getSelectedAccount = { [pscustomobject]@{ LocalConfig = 'fixture.vdf' } }
-                function Get-LaunchOptions { return '"C:\fixture\Game\steamfix.exe" %command%' }
-                function Get-ConfiguredSteamFix { return [pscustomobject]@{ ValidHeader = $true; HasLog = $false; Exe = 'C:\fixture\Game\steamfix.exe' } }
-                & $refreshCurrent
-                Assert-Equal '적용됨 — D2SteamFix 실행 옵션 활성' $lblStatus.Text '적용 완료 상태 표시'
-                Assert-Equal 'Visible' $Window.FindName('ApplyDetails').Visibility '적용 완료 후에도 3단계 되돌리기 바로 표시'
+                Assert-Equal $true $btnCopy.IsEnabled '계정을 못 찾으면 수동 복사 안내는 유지'
+                Assert-Equal $false $btnApply.IsEnabled '계정 없이 자동 설정 비활성화'
                 $click = [Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent)
                 $btnUpdate.RaiseEvent($click)
                 Wait-UpdateCheck
                 Assert-Equal 'Visible' $UpdateBar.Visibility '신규 릴리스 배너 표시'
+                Assert-Equal $true ($UpdateText.Text.Contains("(현재 v$script:AppVersion)")) '신규 릴리스 배너에 실행 중인 버전 표시'
+                function Get-LatestReleaseVersion { return [pscustomobject]@{ Ok = $false; Error = '연결 실패' } }
+                $btnUpdate.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                Wait-UpdateCheck
+                Assert-Equal 'Collapsed' $UpdateBar.Visibility '재확인 실패 시 이전 업데이트 배너 숨김'
+                Assert-Equal '' $ui.Release '재확인 실패 시 이전 링크 제거'
+                Assert-Equal '연결 실패' $fixture.Notices[-1] '업데이트 실패 원인 표시'
+                Assert-Equal $true $btnUpdate.IsEnabled '업데이트 실패 후 재시도 허용'
                 function Get-LatestReleaseVersion { return [pscustomobject]@{ Ok = $true; Version = 'v2.x' } }
                 $btnUpdate.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
                 Wait-UpdateCheck
                 Assert-Equal 'Collapsed' $UpdateBar.Visibility '비교 불가 버전은 업데이트 배너 숨김'
                 Assert-Equal '릴리스 버전 형식을 확인할 수 없습니다.' $fixture.Notices[-1] '비교 불가 버전 안내'
+                function Get-LatestReleaseVersion {
+                    param($Check)
+                    $timer = [Diagnostics.Stopwatch]::StartNew()
+                    while (-not $Check.Cancelled -and $timer.Elapsed.TotalSeconds -lt 3) { Start-Sleep -Milliseconds 10 }
+                    $Check.SawCancel = $Check.Cancelled
+                }
+                $btnUpdate.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                $fixture.Check = $ui.Check
             }
             finally { $Window.Close() }
         }
         $priorSteam = $script:SteamPath
         $priorGame = $script:GameDir
         $priorAccount = $script:SelectedAccountId
-        try { Show-MainWindow }
+        try {
+            Show-MainWindow
+            Assert-Equal $true $fixture.Check.SawCancel '창을 닫으면 진행 중인 업데이트 확인 취소'
+            Assert-Equal 2 $fixture.Notices.Count '창을 닫은 뒤 추가 알림 없음'
+        }
         finally {
             $script:SteamPath = $priorSteam
             $script:GameDir = $priorGame
@@ -1367,6 +1401,41 @@ function Invoke-SelfTest {
         $closeButton.Measure($available)
         Assert-Equal $true ($closeButton.DesiredSize.Height -gt $height) '안내 창 닫기 버튼이 글꼴 크기에 맞춰 조정됨'
     } finally { $testDialog.Close() }
+
+    # 실제 창과 클립보드를 사용하지 않고 진단 편집 및 오류 복사 동작을 확인한다.
+    & {
+        $dialogTest = @{ Copied = ''; Directory = 'C:\fixture\private' }
+        function Set-DialogClipboardText { param($Text) $dialogTest.Copied = $Text }
+        function Test-SteamFixFile { [pscustomobject]@{ Checked = $true; Note = '검사 완료' } }
+        function Show-WpfDialog {
+            param($Window)
+            try {
+                $box = $Window.FindName('BodyBox')
+                $hint = $Window.FindName('PrivacyHint')
+                $copyButton = $Window.FindName('Copy')
+                if ($Window.Title -eq '오류') {
+                    Assert-Equal $true $box.IsReadOnly '오류 설명은 읽기 전용'
+                    Assert-Equal '오류 복사' $copyButton.Content '오류 복사 버튼 표시'
+                } else {
+                    Assert-Equal $false $box.IsReadOnly '진단 정보 사본은 직접 편집 가능'
+                    $box.Text = '편집한 내용'
+                    $Window.FindName('Check').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                    Assert-Equal $false $box.Text.Contains($dialogTest.Directory) '파일 확인 시 지운 경로를 진단 사본에 다시 넣지 않음'
+                    $Window.Content.Measure([Windows.Size]::new(400, 320))
+                    $Window.Content.Arrange([Windows.Rect]::new(0, 0, 400, 320))
+                    Assert-Equal $true ($box.ActualHeight -gt 0 -and $copyButton.ActualHeight -gt 0) '작은 진단 창에서도 본문과 복사 버튼 표시'
+                }
+                $copyButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                if (-not $box.IsReadOnly) {
+                    Assert-Equal 'Visible' $hint.Visibility '파일 확인 및 복사 후에도 개인정보 안내 유지'
+                }
+            } finally { $Window.Close() }
+        }
+        Show-DiagnosticWindow -Report $dialogTest.Directory -GameDir $dialogTest.Directory
+        Assert-Equal ('편집한 내용' + [Environment]::NewLine + '[파일 확인] 검사 완료') $dialogTest.Copied '편집한 진단 사본 복사'
+        Show-Failure -Text '실패' -Detail '상세 정보'
+        Assert-Equal ('실패' + [Environment]::NewLine + '상세 정보') $dialogTest.Copied '오류 설명과 상세 정보 함께 복사'
+    }
 
     $sample = @"
 "UserLocalConfigStore"
@@ -1406,6 +1475,17 @@ function Invoke-SelfTest {
         if ($e.Kind -eq 'block') { $appKeys += $e.Key }
     }
     Assert-Equal '1623730,1085660' ($appKeys -join ',') 'apps 하위 블록만 열거'
+
+    $urlSample = 'UserLocalConfigStore { Software { Valve { Steam { apps { // }' + [Environment]::NewLine +
+                 '1 { Url http://host } 1085660 { LaunchOptions "-old" } } } } } }'
+    Assert-Equal '-old' (Get-LaunchOptions -Text $urlSample) '주석과 따옴표 없는 URL 뒤의 앱 설정 읽기'
+    Assert-Equal ($urlSample.Replace('-old', '-new')) (Set-LaunchOptionsText $urlSample '-new') 'URL 뒤의 기존 앱을 중복 삽입 없이 수정'
+
+    # 문화권별 문자열 비교가 무시할 수 있는 문자도 별도 키나 파일 이름의 일부다.
+    $similarKeys = 'UserLocalConfigStore { Software { Valve { Steam { apps { 108' + [char]0x200C +
+                   '5660 {} 1085660 { Launch' + [char]0x200C + 'Options "-keep" launchoptions "-old" } } } } } }'
+    $editedKeys = Set-LaunchOptionsText $similarKeys '-new'
+    Assert-Equal $true ([string]::Equals($editedKeys, $similarKeys.Replace('-old','-new'), 'Ordinal')) '비슷한 앱 ID와 실행 옵션 키를 원문 그대로 보존'
 
     Write-Host "`n== 실행 옵션 기록 ==" -ForegroundColor Cyan
     $launch = New-LaunchString -GameDir 'C:\Program Files (x86)\Steam\steamapps\common\Destiny 2'
@@ -1452,6 +1532,11 @@ function Invoke-SelfTest {
         (Remove-SteamFixFromOptions -Existing '"C:\D2\steamfix.exe" %command%') '전체 제거'
     Assert-Equal '-DX12' `
         (Remove-SteamFixFromOptions -Existing '-DX12') 'steamfix 없으면 그대로 둠'
+    $otherExe = '"C:\D2\steamfix' + [char]0x200C + '.exe" %command% -dx12'
+    Assert-Equal $otherExe (Remove-SteamFixFromOptions $otherExe) '파일 이름이 비슷한 다른 실행기 보존'
+    Assert-Rejected { Remove-SteamFixFromOptions "$launch $launch -novid" } '중복 실행 경로를 일부만 제거하고 완료로 처리하지 않음'
+    $otherDir = 'C:\D2' + [char]0x200C + '\steamfix.exe'
+    Assert-Equal '경로 변경' (Get-ApplyRecoveryAction '"C:\D2\steamfix.exe" %command%' $otherDir) '이름이 비슷한 다른 게임 폴더 구분'
 
     Write-Host "`n== 게임 폴더 탐지 (라이브러리를 옮긴 경우) ==" -ForegroundColor Cyan
     # 게임을 다른 라이브러리로 옮기면 예전 자리에 빈 폴더와 매니페스트가 남을 수 있다.
@@ -1493,6 +1578,9 @@ function Invoke-SelfTest {
     $lfPath = Join-Path $oldLib 'steamapps\libraryfolders.vdf'
     [System.IO.File]::WriteAllText($lfPath, $lfDup, (New-Object System.Text.UTF8Encoding($false)))
     Assert-Equal 2 (@(Get-SteamLibraries -SteamPath $oldLib).Count) '대소문자·끝 슬래시가 다른 라이브러리 중복 제거'
+    [IO.File]::WriteAllText($lfPath, $lfDup.Replace($escOldLower, 'C:\\bad|path'))
+    Assert-Equal $newLib @(Get-SteamLibraries -SteamPath $oldLib)[1] '잘못된 항목 뒤의 정상 라이브러리 탐지'
+    [IO.File]::WriteAllText($lfPath, $lfDup)
 
     $lfLock = [IO.File]::Open($lfPath, 'Open', 'Read', 'None')
     try {
@@ -1684,6 +1772,11 @@ function Invoke-SelfTest {
     $crlfText = Set-LaunchOptionsText -Text ($sample -replace "`n", "`r`n") -NewValue $probeOpt
     $tCrlf    = & $writeTmp $crlfText
     Assert-Equal $probeOpt (Get-LaunchOptions -LocalConfigPath $tCrlf) 'CRLF 파일에서도 왕복'
+    Assert-Equal $false ($crlfText -match '(?<!\r)\n') 'CRLF 문서에 LF를 섞지 않음'
+    foreach ($source in @($sample, $emptyApps)) {
+        $lfText = Set-LaunchOptionsText -Text ($source.Replace("`r`n", "`n") + "`n") -NewValue $probeOpt
+        Assert-Equal $false ($lfText.Contains("`r")) 'LF 문서에 앱이나 실행 옵션을 추가할 때 LF 유지'
+    }
 
     $threwNoApps = $false
     try { [void](Set-LaunchOptionsText -Text "`"UserLocalConfigStore`"`n{`n}" -NewValue $probeOpt) }
@@ -1943,10 +2036,22 @@ function Invoke-SelfTest {
             if ($script:testRecoveryLock) { $script:testRecoveryLock.Dispose(); $script:testRecoveryLock = $null }
             if ($script:testRecoveryPath) { Remove-Item -LiteralPath $script:testRecoveryPath -Force -ErrorAction SilentlyContinue; $script:testRecoveryPath = $null }
         }
+        for ($n = 1; $n -le $script:BackupKeep; $n++) {
+            $future = Join-Path $stateRoot "localconfig-future-$n.vdf.bak"
+            [IO.File]::WriteAllText($future, 'fixture')
+            [IO.File]::SetLastWriteTimeUtc($future, [datetime]::UtcNow.AddDays($n))
+        }
+        $afterRollback = Save-LocalConfig $srcVdf '시계 변경 후' '12345678' '복구잠금후내용'
+        Assert-Equal $true ([IO.File]::Exists($afterRollback.Path)) '이전 백업 날짜가 미래여도 방금 저장한 백업 보존'
+        Assert-Equal $script:BackupKeep @(Get-ChildItem -LiteralPath $stateRoot -Filter '*.bak').Count '시계 변경 후에도 백업 보관 개수 유지'
         Remove-Item $srcVdf -Force -ErrorAction SilentlyContinue
 
         Save-Settings ([pscustomobject]@{ GameDir = 'D:\내 게임\Destiny 2' })
         Assert-Equal 'D:\내 게임\Destiny 2' (Get-Settings).GameDir '설정 저장 후 다시 읽기'
+        foreach ($invalidPath in @('..\game', 'C:\bad|path', 123, @('C:\game'))) {
+            Save-Settings ([pscustomobject]@{ GameDir = $invalidPath })
+            Assert-Null (Get-Settings) '잘못된 수동 경로는 무시하고 자동 탐지 허용'
+        }
         Set-Content -LiteralPath $script:SettingsPath -Value '{ 망가진' -Encoding UTF8
         Assert-Null (Get-Settings) '깨진 설정 파일은 null (예외 아님)'
         Remove-Item -LiteralPath $script:SettingsPath -Force -ErrorAction SilentlyContinue
@@ -2119,7 +2224,70 @@ function Invoke-SelfTest {
             Assert-Rejected { Save-LocalConfig $config 'changed' '42' 'original' } '잘못된 인코딩으로 저장 거부'
             Assert-Equal $original (Get-FileHash -LiteralPath $config).Hash '거부 시 원본 바이트 보존'
         }
-        [IO.File]::WriteAllText((Join-Path $newDir 'steamfix.exe'), 'MZ')
+        # 실제 WPF 클릭 처리기와 임시 VDF로 경로 변경, 재적용, 되돌리기를 연속 검사한다.
+        & {
+            $testAccount = [pscustomobject]@{ AccountId = '42'; Label = '테스트'; LocalConfig = $config; LastWrite = Get-Date }
+            function Get-SteamPath { return $checkRoot }
+            function Get-Settings { return [pscustomobject]@{ GameDir = $newDir } }
+            function Get-SteamAccounts { return $testAccount }
+            function Test-SteamRunning { return $false }
+            function Stop-SteamClient { throw '검사 중 Steam 종료 금지' }
+            function Show-Note { param($Text,$Title,$Icon) }
+            function Show-Failure { param($Text,$Detail); throw "$Text $Detail" }
+            function Confirm-Action { return $true }
+            function Show-WpfDialog {
+                param($Window)
+                $gameFile = Join-Path $newDir 'destiny2.exe'
+                [IO.File]::WriteAllText($gameFile, 'fixture')
+                [IO.File]::WriteAllText((Join-Path $oldDir 'steamfix.exe'), 'MZ')
+                $priorValue = "$oldPart -novid"
+                [IO.File]::WriteAllText($config, (Set-LaunchOptionsText $sample $priorValue))
+                try {
+                    & $detect
+                    Assert-Equal $true ($lblExe.Text -like '*없습니다*') '파일 준비 전 2단계 누락 안내'
+                    Assert-Equal 'ID 42  ·  테스트' $cmbAccount.SelectedItem.Tag '닫힌 계정 목록에 ID와 이름 표시'
+                    Assert-Equal "$newPart -novid" $txtLaunch.Text '경로 변경 미리보기에 기존 게임 인수 보존'
+                    Assert-Equal 'Wrap' $txtLaunch.TextWrapping '긴 실행 옵션 미리보기 줄바꿈'
+                    [IO.File]::WriteAllText((Join-Path $newDir 'steamfix.exe'), 'MZ')
+                    & $refreshCurrent
+                    Assert-Equal $true ($lblExe.Text -like '*확인됨*') '파일 추가 후 2단계 설명도 갱신'
+                    Assert-Equal $true ($lblStatus.Text -like '*실행 경로가 다릅니다*') '이전 폴더에 실행 파일이 남아 있어도 경로 변경 안내'
+                    Assert-Equal $false $Window.FindName('Step3').Text.StartsWith('✓') '이전 경로는 3단계 완료 표시 제외'
+                    [IO.File]::Delete($gameFile)
+                    $btnApply.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                    Assert-Equal $priorValue (Get-LaunchOptions $config) '적용 직전 게임 파일이 사라지면 원본 유지'
+                    Assert-Equal '' $txtLaunch.Text '게임이 없는 폴더의 실행 경로를 제안하지 않음'
+                    Assert-Equal 'Visible' $lblWarn.Visibility '게임 파일이 사라지면 1단계 경고 표시'
+                    [IO.File]::WriteAllText($gameFile, 'fixture')
+                    $btnApply.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                    Assert-Equal "$newPart -novid" (Get-LaunchOptions $config) '새 경로 적용 후 기존 인수 보존'
+                    Assert-Equal 'Collapsed' $lblWarn.Visibility '게임 파일 복원 후 1단계 경고 해제'
+                    Assert-Equal '적용됨 — D2SteamFix 실행 옵션 활성' $lblStatus.Text '적용 완료 상태 표시'
+                    Assert-Equal $true $btnRemove.IsEnabled '적용한 설정은 되돌리기 허용'
+                    Assert-Equal 'Visible' $Window.FindName('ApplyDetails').Visibility '적용 완료 후에도 3단계 되돌리기 바로 표시'
+                    $before = @(Get-ChildItem -LiteralPath $script:StateDir -Filter '*.bak').Count
+                    $btnApply.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                    Assert-Equal $before @(Get-ChildItem -LiteralPath $script:StateDir -Filter '*.bak').Count '같은 경로 재적용 시 백업 추가 없음'
+                    [IO.File]::Delete($gameFile)
+                    $btnRemove.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                    Assert-Equal '-novid' (Get-LaunchOptions $config) '게임을 옮긴 후에도 되돌리기 허용'
+                    Assert-Equal $false $btnRemove.IsEnabled '제거할 내용이 없으면 되돌리기 비활성화'
+                    [IO.File]::WriteAllText($gameFile, 'fixture')
+                    [IO.File]::WriteAllText($config, (Set-LaunchOptionsText $sample "$newPart %command%"))
+                    & $refreshCurrent
+                    Assert-Equal $true ($lblStatus.Text -like '실행 옵션 충돌*') '중복 %command%를 적용 완료로 표시하지 않음'
+                    Assert-Equal $false ($btnApply.IsEnabled -or $btnCopy.IsEnabled) '별도 실행 호출과 충돌하면 설정과 복사를 비활성화'
+                    Assert-Equal '' $txtLaunch.Text '충돌 시 잘못된 병합 값은 표시하지 않음'
+                } finally { $Window.Close() }
+            }
+            $priorSteam, $priorGame, $priorAccount = $script:SteamPath, $script:GameDir, $script:SelectedAccountId
+            $priorAccounts = $script:Accounts
+            try { Show-MainWindow }
+            finally {
+                $script:SteamPath, $script:GameDir, $script:SelectedAccountId = $priorSteam, $priorGame, $priorAccount
+                $script:Accounts = $priorAccounts
+            }
+        }
         [IO.File]::WriteAllText((Join-Path $oldDir 'steamfix.exe'), 'bad')
         [IO.File]::WriteAllText((Join-Path $newDir 'steamfix.log'), 'NEW-LOG')
         $state = Get-ConfiguredSteamFix $oldPart
@@ -2341,9 +2509,9 @@ function Get-ThemeResources {
   <Style TargetType="Window"><Setter Property="FontFamily" Value="Malgun Gothic"/></Style>
   <Style TargetType="Button">
     <Setter Property="Foreground" Value="#EEF3FA"/><Setter Property="Background" Value="#1B2636"/>
-    <Setter Property="BorderBrush" Value="#34465D"/><Setter Property="Padding" Value="9,5"/><Setter Property="Margin" Value="0,2,4,2"/>
+    <Setter Property="BorderBrush" Value="#36475D"/><Setter Property="Padding" Value="11,6"/><Setter Property="Margin" Value="0,2,6,2"/>
     <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
-      <Border Name="Frame" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" Padding="{TemplateBinding Padding}" CornerRadius="2">
+      <Border Name="Frame" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" Padding="{TemplateBinding Padding}" CornerRadius="4">
         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" RecognizesAccessKey="True"/>
       </Border><ControlTemplate.Triggers>
         <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Frame" Property="BorderBrush" Value="#5EC8E5"/></Trigger>
@@ -2375,7 +2543,8 @@ function Get-ThemeResources {
     <ControlTemplate TargetType="ComboBox"><Grid Name="ComboRoot"><ToggleButton Name="DropToggle" ClickMode="Press" BorderBrush="#34465D" Focusable="False" IsChecked="{Binding IsDropDownOpen, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}">
       <ToggleButton.Template><ControlTemplate TargetType="ToggleButton"><Border Name="Box" Background="#101620" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="2"/>
       <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Box" Property="BorderBrush" Value="#5EC8E5"/></Trigger></ControlTemplate.Triggers></ControlTemplate></ToggleButton.Template>
-    </ToggleButton><TextBlock Text="{TemplateBinding SelectionBoxItem}" Margin="8,5,24,5" IsHitTestVisible="False" TextTrimming="CharacterEllipsis"/>
+    </ToggleButton><TextBlock Name="SelectedAccount" Text="{Binding SelectedItem.Tag, RelativeSource={RelativeSource TemplatedParent}, TargetNullValue=계정 선택, FallbackValue=계정 선택}"
+                              Margin="8,5,24,5" IsHitTestVisible="False" TextTrimming="CharacterEllipsis"/>
     <Path Data="M0,0 L8,0 4,4 Z" Fill="#5EC8E5" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" IsHitTestVisible="False"/>
     <Popup Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False">
       <Border Background="#131A25" BorderBrush="#34465D" BorderThickness="1" MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}">
@@ -2398,9 +2567,16 @@ function Get-ThemeResources {
     <ControlTemplate.Triggers><Trigger Property="IsExpanded" Value="True"><Setter TargetName="DrawerBody" Property="Visibility" Value="Visible"/></Trigger></ControlTemplate.Triggers>
   </ControlTemplate></Setter.Value></Setter></Style>
   <Style x:Key="Card" TargetType="Border"><Setter Property="Background" Value="#131A25"/><Setter Property="BorderBrush" Value="#273347"/>
-    <Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="11,8"/><Setter Property="Margin" Value="0,0,0,6"/><Setter Property="CornerRadius" Value="3"/></Style>
-  <Style x:Key="Summary" TargetType="TextBlock"><Setter Property="TextTrimming" Value="CharacterEllipsis"/><Setter Property="VerticalAlignment" Value="Center"/>
-    <Setter Property="ToolTip" Value="{Binding Text, RelativeSource={RelativeSource Self}}"/><Setter Property="Foreground" Value="#9AA7BD"/></Style>
+    <Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="14,10"/><Setter Property="Margin" Value="0,0,0,8"/><Setter Property="CornerRadius" Value="6"/></Style>
+  <Style x:Key="Summary" TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap"/><Setter Property="VerticalAlignment" Value="Center"/>
+    <Setter Property="Foreground" Value="#ADBDD1"/></Style>
+  <Style x:Key="StepTitle" TargetType="TextBlock" BasedOn="{StaticResource Summary}">
+    <Setter Property="Foreground" Value="#EEF3FA"/><Setter Property="FontSize" Value="15"/><Setter Property="FontWeight" Value="SemiBold"/>
+  </Style>
+  <Style x:Key="StepNumber" TargetType="TextBlock">
+    <Setter Property="FontFamily" Value="Consolas"/><Setter Property="FontSize" Value="17"/><Setter Property="FontWeight" Value="Bold"/>
+    <Setter Property="Foreground" Value="#9AA7BD"/><Setter Property="Margin" Value="0,6,14,0"/><Setter Property="VerticalAlignment" Value="Top"/>
+  </Style>
 </Window.Resources>
 '@
 }
@@ -2408,45 +2584,120 @@ function Get-ThemeResources {
 function Get-MainWindowXaml {
 @"
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    Title="$script:WindowTitle" Width="740" SizeToContent="Height" Background="#0D1118" Foreground="#EEF3FA" FontFamily="Malgun Gothic" UseLayoutRounding="True">
+    Title="$script:WindowTitle" Width="800" SizeToContent="Height" Background="#0D1118" Foreground="#EEF3FA"
+    FontFamily="Malgun Gothic" FontSize="13" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
 $(Get-ThemeResources)
 <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><StackPanel>
-<Border Height="3"><Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
-<GradientStop Color="#D9B15F" Offset="0"/><GradientStop Color="#5EC8E5" Offset="0.6"/><GradientStop Color="#273347" Offset="1"/></LinearGradientBrush></Border.Background></Border>
-<StackPanel Margin="16,12,16,8">
-<DockPanel LastChildFill="False"><Image Name="Emblem" Width="32" Height="32" Margin="0,0,8,0"/>
-<TextBlock Text="D2SteamFix 도우미" FontSize="21" FontWeight="SemiBold" VerticalAlignment="Center"/>
-<Border Background="#273347" VerticalAlignment="Center" Margin="7,0" Padding="5,2"><TextBlock Text="v$script:AppVersion" Foreground="#D9B15F" FontSize="10"/></Border>
-<WrapPanel DockPanel.Dock="Right"><Button Name="btnRefresh" Content="다시 검사"/><Button Name="btnUpdate" Content="업데이트 확인"/><Button Name="btnHelp" Content="사용법"/><Button Name="btnDiag" Content="작동 안 될 때"/></WrapPanel></DockPanel>
-<TextBlock Text="Destiny 2 Steam 실행 옵션 안전 설정 · 백업 · 복구 진단" Foreground="#9AA7BD" Margin="0,3,0,10"/>
-<Border Name="pnlStatus" Style="{StaticResource Card}" Padding="12"><DockPanel>
-<StackPanel DockPanel.Dock="Right" Width="184" Margin="10,0,0,0"><TextBlock Text="STEAM ACCOUNT" FontSize="10" Foreground="#9AA7BD" Margin="0,0,0,3"/>
-<ComboBox Name="cmbAccount" ToolTip="{Binding SelectedItem, RelativeSource={RelativeSource Self}}"/></StackPanel>
-<TextBlock Name="Diamond" Text="◆" FontSize="20" Foreground="#D9B15F" VerticalAlignment="Center" Margin="0,0,8,0"/>
-<StackPanel VerticalAlignment="Center"><TextBlock Name="lblStatus" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"/>
-<TextBlock Name="lblStatusSub" Style="{StaticResource Summary}" Margin="0,3,0,0"/></StackPanel></DockPanel></Border>
-<Border Name="Banner" Style="{StaticResource Card}" Visibility="Collapsed"><StackPanel><TextBlock Name="BannerText" TextWrapping="Wrap"/>
-<WrapPanel Name="BannerActions"/></StackPanel></Border>
-<Border Name="UpdateBar" Style="{StaticResource Card}" BorderBrush="#5EC8E5" Visibility="Collapsed"><DockPanel>
-<WrapPanel DockPanel.Dock="Right"><Button Name="btnRelease" Content="릴리스 페이지 열기"/><Button Name="btnDismiss" Content="닫기"/></WrapPanel>
-<TextBlock Name="UpdateText" VerticalAlignment="Center" Foreground="#5EC8E5"/></DockPanel></Border>
-<Border Name="Card1" Style="{StaticResource Card}"><StackPanel><DockPanel>
-<Button DockPanel.Dock="Right" Name="btnPick" Content="게임 폴더 직접 지정"/><TextBlock Name="Step1" Text="STEP 1 · Steam 및 Destiny 2 경로 확인" VerticalAlignment="Center" Margin="0,0,8,0" FontWeight="SemiBold"/>
-<TextBlock Name="lblGame" Style="{StaticResource Summary}"/></DockPanel><TextBlock Name="lblSteam" Style="{StaticResource Summary}"/>
-<TextBlock Name="lblWarn" Foreground="#D9B15F" TextWrapping="Wrap"/></StackPanel></Border>
-<Border Name="Card2" Style="{StaticResource Card}"><StackPanel><DockPanel><WrapPanel DockPanel.Dock="Right">
-<Button Name="btnOpenFolder" Content="게임 폴더 열기"/><Button Name="btnDefender" Content="백신에 잡힐 때"/></WrapPanel>
-<TextBlock Name="Step2" Text="STEP 2 · steamfix.exe 준비" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,0,8,0"/><TextBlock Name="lblExe" Style="{StaticResource Summary}"/></DockPanel>
-<WrapPanel Name="DownloadActions"><Button Name="btnDownload" Content="다운로드 안내 열기"/><Button Name="btnCopyUrl" Content="다운로드 주소 복사"/></WrapPanel></StackPanel></Border>
-<Border Name="Card3" Style="{StaticResource Card}"><StackPanel>
-<TextBlock Name="Step3" Text="STEP 3 · Steam 실행 옵션 설정" VerticalAlignment="Center" FontWeight="SemiBold"/>
-<StackPanel Name="ApplyDetails"><TextBox Name="txtLaunch" IsReadOnly="True" Margin="0,5" ToolTip="도우미 실행 부분 (기존 게임 인수 제외)"/>
-<WrapPanel><Button Name="btnApply" Content="자동으로 설정하기"/><Button Name="btnCopy" Content="복사해서 직접 넣기"/>
-<Button Name="btnRemove" Content="설정 되돌리기" Foreground="#EF5350"/></WrapPanel>
-<DockPanel><Button Name="btnBackupDir" DockPanel.Dock="Right" Content="백업 폴더 열기 →" Style="{StaticResource Link}"/><TextBlock Name="lblBackupPath" Style="{StaticResource Summary}" FontSize="11"/></DockPanel></StackPanel></StackPanel></Border>
-<Expander Name="LogDrawer" Foreground="#9AA7BD" Header="작업 로그 보기 (0줄)" IsExpanded="False"><TextBox Name="txtLog" Height="110" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/></Expander>
-<DockPanel Margin="0,7,0,0"><TextBlock DockPanel.Dock="Right" Text="만든이 · SDS" Foreground="#9AA7BD" VerticalAlignment="Center"/><Button Name="lblFooter" HorizontalAlignment="Left" Style="{StaticResource Link}" FontSize="11" Content="원본: github.com/d2checkpoint-com/D2SteamFix (GPL-2.0) · 별개의 보조 도구"/></DockPanel>
-</StackPanel></StackPanel></ScrollViewer></Window>
+  <Border Height="3"><Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+    <GradientStop Color="#D9B15F" Offset="0"/><GradientStop Color="#5EC8E5" Offset="0.6"/><GradientStop Color="#273347" Offset="1"/>
+  </LinearGradientBrush></Border.Background></Border>
+  <StackPanel Margin="18,15,18,10">
+    <DockPanel Margin="0,0,0,14">
+      <StackPanel Name="Brand" Orientation="Horizontal" VerticalAlignment="Center">
+        <Image Name="Emblem" Width="40" Height="40" Margin="0,0,10,0"/>
+        <StackPanel>
+          <StackPanel Orientation="Horizontal">
+            <TextBlock Text="D2SteamFix 도우미" FontSize="21" FontWeight="SemiBold"/>
+            <Border Background="#2B2930" CornerRadius="3" Margin="8,0" Padding="6,2" VerticalAlignment="Center">
+              <TextBlock Text="v$script:AppVersion" Foreground="#F1CC80" FontSize="11" FontFamily="Consolas"/>
+            </Border>
+          </StackPanel>
+          <TextBlock Text="Destiny 2  /  Steam 실행 옵션" Foreground="#A7B6CC" FontSize="12" Margin="0,2,0,0"/>
+        </StackPanel>
+      </StackPanel>
+      <WrapPanel Name="Toolbar" HorizontalAlignment="Right" VerticalAlignment="Center">
+        <Button Name="btnRefresh" Content="다시 검사" ToolTip="설치 상태 다시 검사 (F5)"/>
+        <Button Name="btnUpdate" Content="업데이트 확인"/>
+        <Button Name="btnHelp" Content="사용법" ToolTip="사용법 보기 (F1)"/>
+        <Button Name="btnDiag" Content="작동 안 될 때" Margin="0,2"/>
+      </WrapPanel>
+    </DockPanel>
+    <Border Name="pnlStatus" Style="{StaticResource Card}" Padding="16,12">
+      <DockPanel>
+        <StackPanel Name="AccountPanel" DockPanel.Dock="Right" Width="228" Margin="16,0,0,0" VerticalAlignment="Center">
+          <TextBlock Name="AccountLabel" Text="Steam 계정" FontSize="12" Foreground="#BECCE0" Margin="0,0,0,5"/>
+          <ComboBox Name="cmbAccount" AutomationProperties.Name="설정을 적용할 Steam 계정"
+                    ToolTip="{Binding SelectedItem.Content, RelativeSource={RelativeSource Self}}" MinHeight="30"/>
+        </StackPanel>
+        <TextBlock Name="Diamond" Text="◆" FontSize="18" Foreground="#D9B15F" VerticalAlignment="Center" Margin="0,0,12,0"/>
+        <StackPanel VerticalAlignment="Center">
+          <TextBlock Name="lblStatus" FontSize="17" FontWeight="SemiBold" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+          <TextBlock Name="lblStatusSub" Style="{StaticResource Summary}" Margin="0,5,0,0" MaxHeight="60" TextTrimming="CharacterEllipsis"
+                     ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+    <Border Name="Banner" Style="{StaticResource Card}" Visibility="Collapsed">
+      <StackPanel><TextBlock Name="BannerText" TextWrapping="Wrap" Margin="0,0,0,6"/><WrapPanel Name="BannerActions"/></StackPanel>
+    </Border>
+    <Border Name="UpdateBar" Style="{StaticResource Card}" BorderBrush="#5EC8E5" Visibility="Collapsed">
+      <DockPanel>
+        <WrapPanel DockPanel.Dock="Right"><Button Name="btnRelease" Content="릴리스 페이지 열기"/><Button Name="btnDismiss" Content="닫기"/></WrapPanel>
+        <TextBlock Name="UpdateText" Style="{StaticResource Summary}" Foreground="#5EC8E5"/>
+      </DockPanel>
+    </Border>
+    <Border Name="Card1" Style="{StaticResource Card}">
+      <DockPanel>
+        <TextBlock Name="Number1" Text="01" Style="{StaticResource StepNumber}"/>
+        <StackPanel>
+          <DockPanel>
+            <Button DockPanel.Dock="Right" Name="btnPick" Content="게임 폴더 직접 지정" Margin="6,2,0,2"/>
+            <TextBlock Name="Step1" Text="게임 설치 위치" Style="{StaticResource StepTitle}"/>
+          </DockPanel>
+          <TextBlock Name="lblGame" Style="{StaticResource Summary}" FontFamily="Consolas, Malgun Gothic" Margin="0,2,0,2"/>
+          <TextBlock Name="lblSteam" Style="{StaticResource Summary}" FontFamily="Consolas, Malgun Gothic"/>
+          <TextBlock Name="lblWarn" Foreground="#F1CC80" TextWrapping="Wrap" Margin="0,4,0,0"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+    <Border Name="Card2" Style="{StaticResource Card}">
+      <DockPanel>
+        <TextBlock Name="Number2" Text="02" Style="{StaticResource StepNumber}"/>
+        <StackPanel>
+          <DockPanel>
+            <WrapPanel Name="FileTools" DockPanel.Dock="Right">
+              <Button Name="btnOpenFolder" Content="게임 폴더 열기"/>
+              <Button Name="btnDefender" Content="백신에 잡힐 때" Margin="0,2"/>
+            </WrapPanel>
+            <TextBlock Name="Step2" Text="steamfix.exe 준비" Style="{StaticResource StepTitle}"/>
+          </DockPanel>
+          <TextBlock Name="lblExe" Style="{StaticResource Summary}" Margin="0,2,0,2"/>
+          <WrapPanel Name="DownloadActions" Margin="0,6,0,0">
+            <Button Name="btnDownload" Content="다운로드 안내 열기"/><Button Name="btnCopyUrl" Content="다운로드 주소 복사"/>
+          </WrapPanel>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+    <Border Name="Card3" Style="{StaticResource Card}">
+      <DockPanel>
+        <TextBlock Name="Number3" Text="03" Style="{StaticResource StepNumber}"/>
+        <StackPanel>
+          <TextBlock Name="Step3" Text="Steam 실행 옵션" Style="{StaticResource StepTitle}" Margin="0,4,0,7"/>
+          <StackPanel Name="ApplyDetails">
+            <TextBox Name="txtLaunch" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" MaxHeight="85"
+                     Margin="0,2,0,8" Padding="9,7" AutomationProperties.Name="실행 옵션 미리보기"/>
+            <DockPanel>
+              <Button DockPanel.Dock="Right" Name="btnRemove" Content="설정 되돌리기" VerticalAlignment="Center" Foreground="#FFA8A5" Background="#251E29" BorderBrush="#553640" Margin="0,2"/>
+              <WrapPanel><Button Name="btnApply" Content="자동으로 설정하기" FontWeight="SemiBold"/>
+                <Button Name="btnCopy" Content="복사해서 직접 넣기"/></WrapPanel>
+            </DockPanel>
+            <DockPanel Margin="0,6,0,0">
+              <Button Name="btnBackupDir" DockPanel.Dock="Right" Content="백업 폴더 열기 →" Style="{StaticResource Link}" Margin="6,0,0,0"/>
+              <TextBlock Name="lblBackupPath" Style="{StaticResource Summary}" FontSize="12"/>
+            </DockPanel>
+          </StackPanel>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+    <Expander Name="LogDrawer" Foreground="#ADBDD1" Header="작업 로그 보기 (0줄)" IsExpanded="False">
+      <TextBox Name="txtLog" AutomationProperties.Name="작업 로그" Height="120" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto"/>
+    </Expander>
+    <DockPanel Margin="0,6,0,0">
+      <TextBlock DockPanel.Dock="Right" Text="만든이 · SDS" Foreground="#9AA7BD" FontSize="12" VerticalAlignment="Center"/>
+      <Button Name="lblFooter" HorizontalAlignment="Left" Style="{StaticResource Link}" FontSize="12" Content="원본 D2SteamFix (GPL-2.0)  ↗" ToolTip="$script:RepoUrl"/>
+    </DockPanel>
+  </StackPanel>
+</StackPanel></ScrollViewer></Window>
 "@
 }
 
@@ -2456,8 +2707,13 @@ function Get-HelperDialogXaml {
  Background="#0D1118" Foreground="#EEF3FA" FontFamily="Malgun Gothic" WindowStartupLocation="CenterScreen" SizeToContent="Height" Width="540">
 $(Get-ThemeResources)
 <Grid Margin="16"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
-<TextBlock Name="Heading" FontWeight="SemiBold" FontSize="18" Margin="0,0,0,10"/>
-<TextBox Grid.Row="1" Name="BodyBox" TextWrapping="Wrap" FontFamily="Malgun Gothic" VerticalScrollBarVisibility="Auto"/>
+<StackPanel>
+<TextBlock Name="Heading" FontWeight="SemiBold" FontSize="18" TextWrapping="Wrap" Margin="0,0,0,10"/>
+<TextBlock Name="PrivacyHint" Visibility="Collapsed" TextWrapping="Wrap" Foreground="#D9B15F" Margin="0,0,0,10"
+ Text="공유 전 계정 이름·ID, 경로, 실행 인수와 로그의 개인 정보를 지우세요. 이 창의 사본만 수정됩니다."/>
+</StackPanel>
+<TextBox Grid.Row="1" Name="BodyBox" TextWrapping="Wrap" FontFamily="Malgun Gothic" VerticalScrollBarVisibility="Auto"
+ IsReadOnly="True" AutomationProperties.LabeledBy="{Binding ElementName=Heading}"/>
 <TextBlock Grid.Row="2" Name="Feedback" TextWrapping="Wrap" Margin="0,5"/>
 <WrapPanel Grid.Row="3" HorizontalAlignment="Right"><Button Name="Check" Content="파일 확인" Visibility="Collapsed"/>
 <Button Name="Copy" Visibility="Collapsed"/><Button Name="Accept" Content="계속" Visibility="Collapsed"/>
@@ -2470,6 +2726,11 @@ function Show-WpfDialog {
     return $Window.ShowDialog()
 }
 
+function Set-DialogClipboardText {
+    param([string]$Text)
+    [Windows.Clipboard]::SetText($Text)
+}
+
 function Show-HelperDialog {
     param($Owner, [string]$Title, [string]$Body, [string]$Tone = '#5EC8E5',
           [string]$CopyLabel, [string]$CopyText, [switch]$Confirm, [switch]$Diagnostic, [string]$GameDir)
@@ -2477,7 +2738,12 @@ function Show-HelperDialog {
     $dialog.Title = $Title
     $dialog.Icon = New-AppWindowIcon
     $dialog.MaxHeight = [Windows.SystemParameters]::WorkArea.Height - 24
+    if (-not $Diagnostic -and $Body.Length -gt 500) {
+        $dialog.Width = 690
+        $dialog.MaxHeight = [Math]::Min(680.0, $dialog.MaxHeight)
+    }
     $dialog.MaxWidth = [Windows.SystemParameters]::WorkArea.Width - 16
+    $dialog.MinWidth = [Math]::Min(320.0, $dialog.MaxWidth)
     if ($Owner -and $Owner.IsVisible) { $dialog.Owner = $Owner; $dialog.WindowStartupLocation = 'CenterOwner' }
     $heading = $dialog.FindName('Heading')
     $heading.Text = "◆  $Title"
@@ -2505,8 +2771,13 @@ function Show-HelperDialog {
         $copy.Content = $CopyLabel
         $copy.Add_Click({
             try {
-                if ($Diagnostic) { [Windows.Clipboard]::SetText($bodyBox.Text) }
-                else { [Windows.Clipboard]::SetText($CopyText) }
+                $value = if ($Diagnostic) { $bodyBox.Text } else { $CopyText }
+                if ([string]::IsNullOrWhiteSpace($value)) {
+                    $feedback.Foreground = '#D9B15F'
+                    $feedback.Text = '복사할 내용이 없습니다.'
+                    return
+                }
+                Set-DialogClipboardText $value
                 $feedback.Foreground = '#3DD598'
                 $feedback.Text = '복사했습니다.'
             } catch { $feedback.Foreground = '#EF5350'; $feedback.Text = '복사하지 못했습니다. 글자를 직접 선택해 복사하세요.' }
@@ -2514,22 +2785,27 @@ function Show-HelperDialog {
     }
     if ($Diagnostic) {
         $dialog.SizeToContent = 'Manual'
-        $dialog.MinWidth = 540
-        $dialog.MinHeight = 380
+        $dialog.MinWidth = [Math]::Min(420.0, $dialog.MaxWidth)
+        $dialog.MinHeight = [Math]::Min(380.0, $dialog.MaxHeight)
         $dialog.Width = 740
         $dialog.Height = 560
         $bodyBox.FontFamily = 'Consolas, Malgun Gothic'
-        $feedback.Text = '공유 전 계정 이름·ID, 경로, 실행 인수와 로그의 개인 정보를 가리세요.'
+        $bodyBox.IsReadOnly = $false
+        $bodyBox.AcceptsReturn = $true
+        $bodyBox.Add_TextChanged({ $feedback.Text = '' })
+        $dialog.FindName('PrivacyHint').Visibility = 'Visible'
         $check = $dialog.FindName('Check')
         $check.Visibility = 'Visible'
+        if ($GameDir) { $check.ToolTip = $GameDir }
         $check.Add_Click({
             try {
                 $res = Test-SteamFixFile -GameDir $GameDir
                 $note = if ($res.Blocked) { $res.Blocked } elseif ($res.Checked) { $res.Note } else { '게임 폴더를 먼저 지정해 주세요.' }
+                # 사용자가 지운 경로를 복사할 내용에 다시 넣지 않는다.
+                $bodyBox.AppendText([Environment]::NewLine + "[파일 확인] $note")
+                $bodyBox.ScrollToEnd()
                 $feedback.Foreground = if ($res.Checked -and -not $res.Blocked) { '#3DD598' } else { '#EF5350' }
                 $feedback.Text = $note
-                $bodyBox.AppendText([Environment]::NewLine + "[파일 확인] $GameDir — $note")
-                $bodyBox.ScrollToEnd()
             } catch { $feedback.Foreground = '#EF5350'; $feedback.Text = "확인 실패: $($_.Exception.Message)" }
         })
     }
@@ -2549,7 +2825,8 @@ function Confirm-Action {
 
 function Show-Failure {
     param([string]$Text, [string]$Detail, [string]$Title = '오류')
-    [void](Show-HelperDialog -Owner $form -Title $Title -Body (($Text,$Detail -ne '') -join [Environment]::NewLine) -Tone '#EF5350')
+    $body = ($Text,$Detail -ne '') -join [Environment]::NewLine
+    [void](Show-HelperDialog -Owner $form -Title $Title -Body $body -Tone '#EF5350' -CopyLabel '오류 복사' -CopyText $body)
 }
 
 function Show-TextDialog {
@@ -2576,6 +2853,7 @@ function Show-MainWindow {
     $area = [Windows.SystemParameters]::WorkArea
     $form.MaxHeight = $area.Height - 24
     $form.MaxWidth = $area.Width
+    $form.MinWidth = [Math]::Min(440.0, $form.MaxWidth)
     $form.FindName('Emblem').Source = $form.Icon
     foreach ($name in 'lblGame','lblSteam','lblExe','lblWarn','lblStatus','lblStatusSub','pnlStatus','cmbAccount',
         'txtLaunch','txtLog','lblBackupPath','lblFooter','btnRefresh','btnUpdate','btnHelp','btnDiag','btnPick',
@@ -2583,16 +2861,17 @@ function Show-MainWindow {
         'Banner','BannerText','BannerActions','UpdateBar','UpdateText','LogDrawer','DownloadActions') {
         Set-Variable -Name $name -Value ($form.FindName($name))
     }
-    $lblBackupPath.Text = "백업: $script:StateDir · 최근 $($script:BackupKeep)개 자동 보관"
+    $lblBackupPath.Text = "변경 전 자동 백업 · 최근 $($script:BackupKeep)개 보관"
+    $lblBackupPath.ToolTip = $script:StateDir
+    $btnBackupDir.ToolTip = $script:StateDir
     $LogDrawer.Add_Expanded({ $txtLog.ScrollToEnd() })
     $ui = @{ RecoveryFile = ''; Release = ''; LogLines = 0 }
     $ui.WindowClosed = $false
     $ui.UpdateCheckRunning = $false
     $form.Add_Closed({ $ui.WindowClosed = $true })
     $btnHelp.Add_Click({
-        $guidePath = Join-Path $PSScriptRoot '사용법 (필독).txt'
-        try { $body = [IO.File]::ReadAllText($guidePath) }
-        catch { $body = "사용법 파일을 열 수 없습니다. 파일 위치: $guidePath" }
+        try { $body = [IO.File]::ReadAllText($script:UsageFile) }
+        catch { $body = "사용법 파일을 열 수 없습니다. 파일 위치: $script:UsageFile" }
         Show-TextDialog -Owner $form -Title '사용법 보기' -Body $body
     })
     $updateTimer = [Windows.Threading.DispatcherTimer]::new()
@@ -2602,6 +2881,7 @@ function Show-MainWindow {
         try {
             $result = $ui.Worker.EndInvoke($ui.Pending) | Select-Object -First 1
             if ($ui.WindowClosed) { return }
+            if (-not $result) { throw '업데이트 확인 결과를 받지 못했습니다. 다시 시도해 주세요.' }
             if (-not $result.Ok) { Show-Note $result.Error -Title '업데이트 확인' -Icon Warning; return }
             $cmp = Compare-HelperVersion $script:AppVersion $result.Version
             if ($null -ne $cmp -and $cmp -lt 0) {
@@ -2609,8 +2889,6 @@ function Show-MainWindow {
                 $UpdateText.Text = "새 버전 v$($result.Version) 출시 (현재 v$script:AppVersion)"
                 $UpdateBar.Visibility = 'Visible'
             } else {
-                $UpdateBar.Visibility = 'Collapsed'
-                $ui.Release = ''
                 if ($null -eq $cmp) { Show-Note '릴리스 버전 형식을 확인할 수 없습니다.' -Title '업데이트 확인' -Icon Warning }
                 else { Show-Note '사용 중인 버전이 최신입니다.' -Title '업데이트 확인' }
             }
@@ -2620,6 +2898,7 @@ function Show-MainWindow {
             $ui.Worker.Dispose()
             $ui.Worker = $null
             $ui.Pending = $null
+            $ui.Check = $null
             $ui.UpdateCheckRunning = $false
             if (-not $ui.WindowClosed) {
                 $btnUpdate.Content = '업데이트 확인'
@@ -2631,23 +2910,27 @@ function Show-MainWindow {
     $btnUpdate.Add_Click({
         if ($ui.UpdateCheckRunning -or $ui.WindowClosed) { return }
         $ui.UpdateCheckRunning = $true
+        $UpdateBar.Visibility = 'Collapsed'
+        $ui.Release = ''
         $btnUpdate.IsEnabled = $false
         $btnUpdate.Content = '확인 중...'
         try {
+            $ui.Check = [hashtable]::Synchronized(@{ Cancelled = $false; Request = $null })
             $ui.Worker = [PowerShell]::Create()
             [void]$ui.Worker.AddScript({
-                param($url, $version, $redirectFunction, $releaseFunction)
+                param($url, $version, $redirectFunction, $releaseFunction, $check)
                 $script:HelperReleasesLatestUrl = $url
                 $script:AppVersion = $version
                 Set-Item Function:Get-ReleaseRedirectLocation ([scriptblock]::Create($redirectFunction))
                 Set-Item Function:Get-LatestReleaseVersion ([scriptblock]::Create($releaseFunction))
-                Get-LatestReleaseVersion
+                Get-LatestReleaseVersion -Check $check
             }).AddArgument($script:HelperReleasesLatestUrl).AddArgument($script:AppVersion).AddArgument(
-                ${function:Get-ReleaseRedirectLocation}.ToString()).AddArgument(${function:Get-LatestReleaseVersion}.ToString())
+                ${function:Get-ReleaseRedirectLocation}.ToString()).AddArgument(${function:Get-LatestReleaseVersion}.ToString()).AddArgument($ui.Check)
             $ui.Pending = $ui.Worker.BeginInvoke()
             $updateTimer.Start()
         } catch {
             if ($ui.Worker) { $ui.Worker.Dispose(); $ui.Worker = $null }
+            $ui.Check = $null
             $ui.UpdateCheckRunning = $false
             $btnUpdate.Content = '업데이트 확인'
             $btnUpdate.IsEnabled = $true
@@ -2687,11 +2970,12 @@ function Show-MainWindow {
     $setStatus = {
         param([string]$Title, [string]$Sub, $Fore, $Back)
         $pnlStatus.Background    = $Back
+        $pnlStatus.BorderBrush   = $Fore
         $lblStatus.Text         = $Title
         $lblStatus.Foreground    = $Fore
         $lblStatusSub.Text      = $Sub
         $form.FindName('Diamond').Foreground = $Fore
-        $lblStatusSub.Foreground = '#9AA7BD'
+        $lblStatusSub.Foreground = '#BFCDDE'
     }
 
     # 설정을 쓰기 전에 Steam 을 반드시 닫아야 한다. 켜져 있으면 Steam 이 종료할 때
@@ -2782,30 +3066,65 @@ function Show-MainWindow {
             try { $current = Get-LaunchOptions -LocalConfigPath $acc.LocalConfig } catch { $current = $null }
         }
         $files = @(Get-RecoveryFiles -GameDir $script:GameDir -Options $current)
-        $pathsReady = $script:SteamPath -and $script:GameDir -and (Test-GameFilesPresent $script:GameDir)
+        $gamePresent = Test-GameFilesPresent $script:GameDir
+        $pathsReady = $script:SteamPath -and $gamePresent
         $exeCheck = Test-SteamFixFile $script:GameDir
         $exeReady = $exeCheck.Checked -and -not $exeCheck.Blocked
+        # 계정 전환이나 적용 중 파일이 바뀌어도 설명과 체크 표시가 같은 검사 결과를 사용한다.
+        $lblExe.Foreground = if ($exeReady -or -not $gamePresent) { '#B7C6D9' } else { $offFore }
+        $lblExe.Text = if ($exeReady) {
+            $size = [math]::Round($exeCheck.File.Length / 1KB, 1)
+            $marker = if (Test-DownloadMarker -Path $exeCheck.File.FullName) { ', 다운로드 출처 표시 있음' } else { '' }
+            'steamfix.exe 확인됨 ({0} KB{1})' -f $size, $marker
+        } elseif ($exeCheck.Checked) { $exeCheck.Blocked }
+        else { 'steamfix.exe 준비 전에 게임 폴더를 확인해 주세요.' }
+
         $state = Get-ConfiguredSteamFix $current
-        $applied = $state -and $state.ValidHeader
-        $steps = @('Steam 및 Destiny 2 경로 확인','steamfix.exe 준비','Steam 실행 옵션 설정')
+        $pathChanged = $state -and $gamePresent -and
+            (Get-ApplyRecoveryAction $current ([IO.Path]::Combine($script:GameDir, $script:ExeName))) -eq '경로 변경'
+        $arguments = if ($state) { $state.Arguments } else { $current }
+        $otherCommand = $arguments -match '%command%'
+        $applied = $pathsReady -and $exeReady -and $state.ValidHeader -and -not $pathChanged -and -not $otherCommand
+        # 미리보기와 저장이 같은 인수를 사용한다. 실제 클릭 시에는 설정을 다시 읽는다.
+        $canMerge = $gamePresent -and -not $otherCommand -and -not $files.Count
+        $btnApply.IsEnabled = $canMerge -and $acc
+        $btnCopy.IsEnabled = $canMerge -and ($null -ne $current -or -not $script:Accounts.Count)
+        $btnRemove.IsEnabled = $acc -and -not $files.Count -and ($state -or $null -eq $current)
+        $btnOpenFolder.IsEnabled = [bool]$script:GameDir
+        $cmbAccount.IsEnabled = $cmbAccount.Items.Count -gt 0
+        $txtLaunch.Text = if ($btnCopy.IsEnabled) { Join-LaunchArguments (New-LaunchString $script:GameDir) $arguments } else { '' }
+        $txtLaunch.Visibility = if ($txtLaunch.Text) { 'Visible' } else { 'Collapsed' }
+        $txtLaunch.ToolTip = if ($acc) { '기존 인수를 포함한 실행 옵션 미리보기' } else { '계정 설정을 읽을 수 없어 앞에 붙일 부분만 표시합니다.' }
+        $steps = @('게임 설치 위치','steamfix.exe 준비','Steam 실행 옵션')
         $done = @($pathsReady,$exeReady,$applied)
         $primary = @($btnPick,$btnDownload,$btnApply)
         $active = [array]::IndexOf($done,$false)
+        if ($files.Count -or ($gamePresent -and -not $script:SteamPath) -or
+            ($active -eq 2 -and (-not $btnApply.IsEnabled -or $null -eq $current))) { $active = -1 }
         for ($i = 0; $i -lt 3; $i++) {
             $n = $i + 1
             $card = $form.FindName("Card$n")
             $title = $form.FindName("Step$n")
-            $mark = if ($done[$i]) { '✓ ' } else { '' }
-            $title.Text = "$($mark)STEP $n · $($steps[$i])"
-            $card.Background = if ($done[$i]) { '#101620' } elseif ($active -eq $i) { '#161F2D' } else { '#131A25' }
-            $card.BorderBrush = if ($done[$i]) { '#1F2B3C' } elseif ($active -eq $i) { '#D9B15F' } else { '#273347' }
+            $title.Text = if ($done[$i]) { "✓  $($steps[$i])" } else { $steps[$i] }
+            $form.FindName("Number$n").Foreground = if ($done[$i]) { $okColor } elseif ($active -eq $i) { $offFore } else { '#9AA7BD' }
+            $card.Background = if ($active -eq $i) { '#182231' } else { '#131A25' }
+            $card.BorderBrush = if ($active -eq $i) { '#D9B15F' } else { '#273347' }
             $primary[$i].Background = if ($active -eq $i) { '#D9B15F' } else { '#1B2636' }
             $primary[$i].Foreground = if ($active -eq $i) { '#0D1118' } else { '#EEF3FA' }
         }
+        $lblGame.Foreground = if ($gamePresent) { '#B7C6D9' } else { $offFore }
         $lblSteam.Visibility = if ($pathsReady) { 'Collapsed' } else { 'Visible' }
+        $lblWarn.Text = if ($script:GameDir -and -not $gamePresent) {
+            $hint = '이 폴더에 destiny2.exe가 없습니다. [게임 폴더 직접 지정]에서 실제 설치 위치를 선택하세요.'
+            if ($ui.AutoGame) { $hint += " 발견한 게임 폴더: $($ui.AutoGame)" }
+            $hint
+        } elseif ($ui.WriteWarning) { '이 폴더에 쓰기 권한이 없습니다. steamfix.log를 만들 수 있는지 확인하세요.' }
+        else { '' }
         $lblWarn.Visibility = if ($lblWarn.Text) { 'Visible' } else { 'Collapsed' }
         $DownloadActions.Visibility = if ($exeReady) { 'Collapsed' } else { 'Visible' }
-        $btnApply.Content = if ($applied) { '설정 다시 확인/적용' } else { '자동으로 설정하기' }
+        $btnApply.Content = if ($applied) { '설정 다시 확인/적용' }
+                            elseif ($pathChanged -and -not $otherCommand) { '새 경로로 설정하기' }
+                            else { '자동으로 설정하기' }
         $BannerActions.Children.Clear()
         $ui.RecoveryFile = ''
         $Banner.Visibility = 'Visible'
@@ -2818,7 +3137,7 @@ function Show-MainWindow {
                 & $setStatus '게임/steamfix 실행 중 — steamfix.dat 감지' ($files -join ', ') $offFore $offBack
             } else {
                 $Banner.BorderBrush = '#EF5350'
-                $BannerText.Text = '파일 탐색기에서 해당 폴더의 steamfix.exe를 직접 실행해 30초 복구 완료를 기다려 주세요. Win+R로 실행하면 작업 폴더가 달라질 수 있습니다.'
+                $BannerText.Text = '파일 탐색기에서 복구 파일이 있는 폴더를 열고 steamfix.exe를 직접 실행하세요. 복구가 끝나면 다시 검사하세요.'
                 & $addBannerAction '복구 폴더 열기 (steamfix.exe 선택)' 'Recovery'
                 & $setStatus '권한 복구 필요 — steamfix.dat 잔류 감지 (삭제 금지)' ($files -join ', ') $badColor $badBack
             }
@@ -2826,47 +3145,43 @@ function Show-MainWindow {
             & $addBannerAction '다시 검사' $btnRefresh
             return
         }
+        $Banner.Visibility = 'Collapsed'
         if (-not $pathsReady) {
-            $BannerText.Text = 'Steam 설치 경로와 destiny2.exe가 있는 게임 폴더를 확인하세요.'
-            & $addBannerAction '게임 폴더 직접 지정' $btnPick
-            & $addBannerAction '다시 검사' $btnRefresh
-            & $setStatus '1단계 필요 — 설치 경로 확인' $lblGame.Text $offFore $offBack
+            $hint = if (-not $script:SteamPath) { 'Steam 설치를 확인한 다음 다시 검사하세요.' } else { 'destiny2.exe가 있는 게임 폴더를 지정하세요.' }
+            & $setStatus '1단계 필요 — 설치 경로 확인' $hint $offFore $offBack
             return
         }
         if ($script:GameDir -and -not $exeReady) {
-            $BannerText.Text = $exeCheck.Blocked
-            & $addBannerAction '다운로드 안내 열기' $btnDownload
-            & $addBannerAction '게임 폴더 열기' $btnOpenFolder
-            & $addBannerAction '백신에 잡힐 때' $btnDefender
-            & $setStatus '2단계 필요 — steamfix.exe를 게임 폴더에 넣어주세요' $script:GameDir $offFore $offBack
+            & $setStatus '2단계 필요 — steamfix.exe 준비' '공식 파일을 게임 폴더에 넣고 다시 검사하세요.' $offFore $offBack
             return
         }
-        $Banner.Visibility = 'Collapsed'
         if (-not $acc) {
             if ($script:Accounts.Count -gt 0) {
-                & $setStatus '○ Steam 계정을 선택해 주세요' '목록에서 사용할 계정을 선택하면 현재 설정을 확인할 수 있습니다.' $offFore $offBack
+                & $setStatus 'Steam 계정을 선택해 주세요' '목록에서 계정을 선택하면 현재 설정을 확인할 수 있습니다.' $offFore $offBack
                 return
             }
-            & $setStatus '○ 확인 불가 — 스팀 계정을 찾지 못했습니다' `
-                         '스팀이 설치되어 있는지 확인한 뒤 [다시 검사]를 눌러 주세요.' $offFore $offBack
+            & $setStatus 'Steam 계정을 찾지 못했습니다' 'Steam에 로그인한 다음 다시 검사하세요.' $offFore $offBack
             return
         }
 
         if ($null -eq $current) {
-            & $setStatus '○ 확인 불가 — 스팀 설정을 읽지 못했습니다' `
-                         '스팀을 한 번 실행한 뒤 [다시 검사]를 눌러 주세요.' $offFore $offBack
+            & $setStatus 'Steam 설정을 읽지 못했습니다' 'Steam을 완전히 종료한 뒤 다시 검사하세요.' $offFore $offBack
             return
         }
 
-        if ($state -and -not $state.ValidHeader) {
+        if ($otherCommand) {
+            & $setStatus '실행 옵션 충돌' 'Steam 속성에서 기존 %command% 호출을 확인하세요.' $offFore $offBack
+        } elseif ($pathChanged) {
+            & $setStatus '게임 폴더와 실행 경로가 다릅니다' ("이전 경로: " + $state.Exe) $offFore $offBack
+        } elseif ($state -and -not $state.ValidHeader) {
             & $setStatus ('● 설정 확인 필요 — ' + $state.Message) $state.Exe $badColor $badBack
         } elseif ($state) {
             $logStatus = if ($state.HasLog) { '로그 있음' } else { '로그 없음' }
-            & $setStatus '적용됨 — D2SteamFix 실행 옵션 활성' "$($state.Exe) · $logStatus" $okColor $okBack
+            & $setStatus '적용됨 — D2SteamFix 실행 옵션 활성' "게임 폴더와 실행 경로 일치 · $logStatus" $okColor $okBack
         } elseif ($current) {
-            & $setStatus '설정 준비 완료 — 아직 적용 전' ('현재 실행 옵션: ' + $current) $offFore $offBack
+            & $setStatus '실행 옵션을 설정할 준비가 됐습니다' '기존 게임 인수를 유지합니다. 3단계에서 내용을 확인하세요.' $offFore $offBack
         } else {
-            & $setStatus '설정 준비 완료 — 아직 적용 전' '오버레이 권한 복구 여부는 확인하지 않았습니다.' $offFore $offBack
+            & $setStatus '실행 옵션을 설정할 준비가 됐습니다' 'Steam 계정을 확인하고 3단계에서 설정하세요.' $offFore $offBack
         }
     }
 
@@ -2897,64 +3212,39 @@ function Show-MainWindow {
 
             $settings = Get-Settings
             $manual = $false
-            if ($settings -and $settings.PSObject.Properties['GameDir'] -and $settings.GameDir -and (Test-Path -PathType Container -LiteralPath $settings.GameDir)) {
+            $ui.AutoGame = $null
+            if ($settings -and [IO.Directory]::Exists($settings.GameDir)) {
                 $script:GameDir = $settings.GameDir
                 $manual = $true
                 if ($script:SteamPath -and -not (Test-GameFilesPresent $script:GameDir)) {
                     $auto = Get-Destiny2Path $script:SteamPath
-                    if ($auto) { & $writeLog "직접 지정한 폴더에 게임이 없습니다. 자동 탐지 후보: $auto" }
+                    if ($auto -and (Test-GameFilesPresent $auto)) {
+                        $ui.AutoGame = $auto
+                        & $writeLog "직접 지정한 폴더에 게임이 없습니다. 자동 탐지 후보: $auto"
+                    }
                 }
             }
             elseif ($script:SteamPath) {
                 $script:GameDir = Get-Destiny2Path -SteamPath $script:SteamPath
-                if ($settings -and $settings.PSObject.Properties['GameDir'] -and $script:GameDir) { & $writeLog "수동 지정 경로를 사용할 수 없어 자동 탐지했습니다: $script:GameDir" }
+                if ($settings -and $script:GameDir) { & $writeLog "수동 지정 경로를 사용할 수 없어 자동 탐지했습니다: $script:GameDir" }
             }
 
             if ($script:GameDir) {
-                $lblGame.Text = ('Destiny 2 폴더  : {0}' -f $script:GameDir)
+                $lblGame.Text = $script:GameDir
                 if ($manual) { $lblGame.Text += ' (직접 지정)' }
-                $lblGame.Foreground = $okColor
             }
             else {
-                $lblGame.Text = 'Destiny 2 폴더  : 찾지 못했습니다. 아래 [게임 폴더 직접 지정]을 눌러 주세요.'
-                $lblGame.Foreground = $badColor
-            }
-
-            if ($script:GameDir) {
-                $exePath = Join-Path $script:GameDir $script:ExeName
-                if (Test-Path -LiteralPath $exePath -PathType Leaf) {
-                    $size = [math]::Round((Get-Item -LiteralPath $exePath).Length / 1KB, 1)
-                    if (Test-IsExecutable -Path $exePath) {
-                        $marker = if (Test-DownloadMarker -Path $exePath) { ', 다운로드 출처 표시 있음' } else { '' }
-                        $lblExe.Text = ('steamfix.exe 확인됨 ({0} KB{1})' -f $size, $marker)
-                        $lblExe.Foreground = $okColor
-                    }
-                    else {
-                        $lblExe.Text = ('steamfix.exe    : 실행 파일이 아닙니다 ({0} KB). 내려받다 실패한 것 같으니 다시 받아 주세요.' -f $size)
-                        $lblExe.Foreground = $badColor
-                    }
-                }
-                else {
-                    $lblExe.Text = 'steamfix.exe    : 게임 폴더에 없습니다. 2단계를 먼저 진행해 주세요.'
-                    $lblExe.Foreground = $badColor
-                }
-                $txtLaunch.Text = New-LaunchString -GameDir $script:GameDir
-            }
-            else {
-                $lblExe.Text = 'steamfix.exe    : 게임 폴더를 먼저 확인해 주세요.'
-                $lblExe.Foreground = $badColor
-                $txtLaunch.Text = ''
+                $lblGame.Text = 'Destiny 2 설치 폴더를 찾지 못했습니다.'
             }
 
             # 게임이 실행되지 않는 두 가지 원인을 미리 잡아낸다.
-            $lblWarn.Text = ''
+            $ui.WriteWarning = $false
             if ($script:GameDir -and -not (Test-GameFilesPresent -GameDir $script:GameDir)) {
-                $lblWarn.Text = '※ 이 폴더에 destiny2.exe 가 없습니다. 게임이 다른 곳에 설치된 것 같습니다. [게임 폴더 직접 지정]을 눌러 주세요.'
                 & $writeLog '주의: 찾은 폴더에 destiny2.exe 가 없습니다. 게임을 다른 라이브러리로 옮긴 흔적일 수 있습니다.'
                 & $writeLog '실행 옵션을 설정하기 전에 게임 위치를 확인하세요. [게임 폴더 직접 지정]으로 실제 위치를 알려주세요.'
             }
             elseif ($script:GameDir -and -not (Test-FolderWritable -Path $script:GameDir)) {
-                $lblWarn.Text = '※ 이 폴더에 쓰기 권한이 없습니다. steamfix 기록 파일을 만들 수 있는지 확인하세요.'
+                $ui.WriteWarning = $true
                 & $writeLog '주의: 게임 폴더에 쓰기 권한이 없습니다.'
                 & $writeLog 'steamfix 는 자기 옆에 steamfix.log 를 만들어야 하는데, 실패하면 시작하자마자 종료됩니다.'
                 & $writeLog '폴더 속성 - 보안에서 사용자 계정에 "쓰기" 권한을 주면 해결됩니다.'
@@ -2972,7 +3262,11 @@ function Show-MainWindow {
                     if ($acc.AccountId -eq $script:SelectedAccountId) { $selectedIndex = $cmbAccount.Items.Count }
                     $suffix = ''
                     if ($acc.IsMostRecent) { $suffix = '  ← 최근 로그인 계정' }
-                    [void]$cmbAccount.Items.Add(('{0}  ·  최근 사용 {1}  (ID {2}){3}' -f $acc.Label, $acc.LastWrite.ToString('yyyy-MM-dd'), $acc.AccountId, $suffix))
+                    $label = if ($acc.Label -eq "계정 $($acc.AccountId)") { '이름 확인 불가' } else { $acc.Label }
+                    $item = [Windows.Controls.ComboBoxItem]::new()
+                    $item.Tag = 'ID {0}  ·  {1}' -f $acc.AccountId, $label
+                    $item.Content = '{0}  ·  최근 사용 {1}{2}' -f $item.Tag, $acc.LastWrite.ToString('yyyy-MM-dd'), $suffix
+                    [void]$cmbAccount.Items.Add($item)
                 }
                 if ($cmbAccount.Items.Count -gt 0) {
                     if (-not $script:SelectedAccountId) { $selectedIndex = 0 }
@@ -3003,10 +3297,13 @@ function Show-MainWindow {
             $lblSteam.Visibility = 'Visible'
             $lblWarn.Visibility = 'Collapsed'
             $DownloadActions.Visibility = 'Visible'
+            foreach ($control in $btnApply,$btnCopy,$btnRemove,$btnOpenFolder,$cmbAccount) { $control.IsEnabled = $false }
+            $txtLaunch.Visibility = 'Collapsed'
             $btnApply.Content = '자동으로 설정하기'
             foreach ($n in 1..3) {
                 $form.FindName("Card$n").Background = '#131A25'
                 $form.FindName("Card$n").BorderBrush = '#273347'
+                $form.FindName("Number$n").Foreground = '#9AA7BD'
                 $label = $form.FindName("Step$n")
                 $label.Text = $label.Text.TrimStart('✓',' ')
             }
@@ -3021,6 +3318,20 @@ function Show-MainWindow {
     }
 
     $btnRefresh.Add_Click({ & $detect })
+    $form.Add_PreviewKeyDown({
+        param($sender,$eventArgs)
+        if ($eventArgs.KeyboardDevice.Modifiers -ne [Windows.Input.ModifierKeys]::None -or -not $form.IsEnabled) { return }
+        $button = switch ($eventArgs.Key) {
+            'F5' { $btnRefresh }
+            'F1' { $btnHelp }
+        }
+        if ($button) {
+            $eventArgs.Handled = $true
+            if (-not $eventArgs.IsRepeat) {
+                $button.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+            }
+        }
+    })
 
     $cmbAccount.Add_SelectionChanged({
         if ($ui.Detecting) { return }
@@ -3133,14 +3444,17 @@ function Show-MainWindow {
 
     $btnBackupDir.Add_Click({ & $openBackupDir })
 
+    $requireGame = {
+        if (Test-GameFilesPresent $script:GameDir) { return $true }
+        & $refreshCurrent
+        Show-Note 'destiny2.exe를 찾을 수 없습니다. [다시 검사]를 누르거나 게임 폴더를 직접 지정해 주세요.' -Icon 'Warning'
+        return $false
+    }
 
     $btnCopy.Add_Click({
-        if (-not $txtLaunch.Text) {
-            Show-Note '먼저 게임 폴더를 확인해 주세요.'
-            return
-        }
+        if (-not (& $requireGame)) { return }
         try {
-            $exePath = Join-Path $script:GameDir $script:ExeName
+            $exePath = [IO.Path]::Combine($script:GameDir, $script:ExeName)
             if ((Test-Path -LiteralPath $exePath) -and -not (Test-IsExecutable $exePath)) {
                 throw 'steamfix.exe의 MZ 헤더를 확인할 수 없습니다. 파일을 다시 받아 주세요.'
             }
@@ -3178,14 +3492,12 @@ function Show-MainWindow {
             Show-Note '설정할 Steam 계정을 선택해 주세요.' -Icon 'Warning'
             return
         }
-        if (-not $script:GameDir) {
-            Show-Note '게임 폴더를 먼저 확인해 주세요.' -Icon 'Warning'
-            return
-        }
+        if (-not (& $requireGame)) { return }
 
-        $exePath = Join-Path $script:GameDir $script:ExeName
+        $exePath = [IO.Path]::Combine($script:GameDir, $script:ExeName)
         $missing = -not [IO.File]::Exists($exePath)
         if ((-not $missing -or [IO.Directory]::Exists($exePath)) -and -not (Test-IsExecutable $exePath)) {
+            & $refreshCurrent
             Show-Note 'steamfix.exe의 MZ 헤더를 확인할 수 없습니다. 파일을 다시 받은 뒤 적용하세요.' -Icon 'Warning'
             return
         }
@@ -3205,6 +3517,7 @@ function Show-MainWindow {
         if (& $checkRecovery (Get-ApplyRecoveryAction $existing $exePath) $existing) { return }
         try {
             if ($null -ne $existing -and [string]::Equals((Merge-LaunchOptions $existing $part), $existing, 'Ordinal')) {
+                & $refreshCurrent
                 Show-Note '이미 같은 실행 옵션이 설정되어 있습니다.' -Title '변경 없음'
                 return
             }
@@ -3224,20 +3537,25 @@ function Show-MainWindow {
             $text = $snapshot.Text
             $existing = Get-LaunchOptions -Text $text
             if ($null -eq $existing) { throw 'localconfig.vdf 구조를 읽지 못했습니다.' }
-            if (& $checkRecovery (Get-ApplyRecoveryAction $existing $exePath) $existing) { return }
+            $action = Get-ApplyRecoveryAction $existing $exePath
+            if (& $checkRecovery $action $existing) { return }
 
-            $newValue = Merge-LaunchOptions -Existing $existing -SteamFixPart (New-LaunchString $script:GameDir)
+            $newValue = Merge-LaunchOptions -Existing $existing -SteamFixPart $part
 
-            if ($existing -and (-not (Get-SteamFixWrapper $existing))) {
+            if ($existing -and ($action -eq '경로 변경' -or -not (Get-SteamFixWrapper $existing))) {
                 $ask = "이미 실행 옵션이 설정되어 있습니다.`n`n변경 전:`n$existing`n`n변경 후:`n$newValue`n`n이대로 진행할까요?"
                 if (-not (Confirm-Action -Text $ask -Title '기존 실행 옵션 확인')) { & $writeLog '취소했습니다.'; return }
+                if (& $checkRecovery $action $existing) { return }
             }
 
             if ([string]::Equals($existing, $newValue, 'Ordinal')) {
+                & $refreshCurrent
                 Show-Note '이미 같은 실행 옵션이 설정되어 있습니다.' -Title '변경 없음'
                 return
             }
+            if (-not (& $requireGame)) { return }
             if ((-not $missing -or (Test-Path -LiteralPath $exePath)) -and -not (Test-IsExecutable $exePath)) {
+                & $refreshCurrent
                 Show-Note 'steamfix.exe가 변경됐거나 MZ 헤더를 확인할 수 없습니다. 파일을 확인한 뒤 다시 시도하세요.' -Icon 'Warning'
                 return
             }
@@ -3303,7 +3621,11 @@ function Show-MainWindow {
                 return
             }
 
-            $newValue = Remove-SteamFixFromOptions -Existing $existing
+            try { $newValue = Remove-SteamFixFromOptions -Existing $existing }
+            catch {
+                Show-Failure -Text '설정을 변경하지 않았습니다.' -Detail $_.Exception.Message
+                return
+            }
             if ($newValue -eq $existing) {
                 & $writeLog 'steamfix 설정이 없어 변경하지 않았습니다.'
                 Show-Note "이 계정의 실행 옵션에는 D2SteamFix 설정이 없습니다.`n아무것도 바꾸지 않았습니다.`n`n현재 실행 옵션:`n$existing" -Title '변경 없음'
@@ -3369,6 +3691,17 @@ function Show-MainWindow {
         $form.Top = $area.Top + ($area.Height - $form.ActualHeight) / 2
     })
     $form.Add_SizeChanged({
+        $compact = $form.ActualWidth -lt 740
+        [Windows.Controls.DockPanel]::SetDock($form.FindName('Brand'), $(if ($compact) { 'Top' } else { 'Left' }))
+        $tools = $form.FindName('Toolbar')
+        $tools.HorizontalAlignment = if ($compact) { 'Left' } else { 'Right' }
+        $tools.Margin = if ($compact) { '0,8,0,0' } else { '0' }
+        $narrow = $form.ActualWidth -lt 590
+        $panel = $form.FindName('AccountPanel')
+        [Windows.Controls.DockPanel]::SetDock($panel, $(if ($narrow) { 'Bottom' } else { 'Right' }))
+        $panel.Width = if ($narrow) { [double]::NaN } else { 228 }
+        $panel.Margin = if ($narrow) { '0,10,0,0' } else { '16,0,0,0' }
+        [Windows.Controls.DockPanel]::SetDock($form.FindName('FileTools'), $(if ($narrow) { 'Bottom' } else { 'Right' }))
         if ($form.IsLoaded -and $form.Top -ge $area.Top -and $form.Top -lt $area.Bottom -and
             $form.Top + $form.ActualHeight -gt $area.Bottom) {
             $form.Top = [Math]::Max($area.Top, $area.Bottom - $form.ActualHeight)
@@ -3377,7 +3710,12 @@ function Show-MainWindow {
     try { [void](Show-WpfDialog $form) }
     finally {
         $ui.WindowClosed = $true
-        if ($ui.UpdateCheckRunning) { & $finishUpdate }
+        if ($ui.UpdateCheckRunning) {
+            $ui.Check.Cancelled = $true
+            $request = $ui.Check.Request
+            if ($request) { $request.Abort() }
+            & $finishUpdate
+        }
     }
 }
 
