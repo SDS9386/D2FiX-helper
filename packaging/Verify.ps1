@@ -1,32 +1,11 @@
 ﻿#Requires -PSEdition Desktop
 param(
     [string]$OutputDirectory,
-    [string]$Version = '2.0.4.0'
+    [string]$Version
 )
 $ErrorActionPreference = 'Stop'
 
-function Resolve-NormalizedVersion {
-    param([string]$RawVersion)
-    $trimmed = if ($null -eq $RawVersion) { '' } else { $RawVersion.Trim() }
-    if ($trimmed -match '^[vV]?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?(?:\.(0|[1-9][0-9]*))?$') {
-        $rawParts = @(
-            $Matches[1],
-            $Matches[2],
-            $(if ($Matches[3]) { $Matches[3] } else { '0' }),
-            $(if ($Matches[4]) { $Matches[4] } else { '0' })
-        )
-        $parts = New-Object System.Collections.Generic.List[int]
-        foreach ($token in $rawParts) {
-            $parsed = 0
-            if (-not [int]::TryParse($token, [ref]$parsed) -or $parsed -lt 0 -or $parsed -gt 65534) {
-                throw "버전 숫자는 0에서 65534 사이여야 합니다: $RawVersion"
-            }
-            $parts.Add($parsed)
-        }
-        return ($parts -join '.')
-    }
-    throw "올바르지 않은 버전 형식입니다: $RawVersion (예: 1.0.4 또는 1.0.4.0)"
-}
+. (Join-Path $PSScriptRoot 'Version.ps1')
 
 function Assert-EncodingAndEol {
     param(
@@ -175,8 +154,44 @@ function Assert-AppIcon {
     Write-Host "OK: $Path (ICO header 0/1/4, decoded 32bpp ARGB PNGs $sortedSizes with alpha=0, System.Drawing.Icon loaded)"
 }
 
+function Assert-BuildDirectory {
+    param([string]$Path, [switch]$AllowEmpty)
+    if ($AllowEmpty -and -not (Test-Path -LiteralPath $Path)) { return }
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { throw "빌드 폴더가 아닙니다. $Path" }
+    $items = @(Get-ChildItem -LiteralPath $Path -Force)
+    if ($AllowEmpty -and $items.Count -eq 0) { return }
+    if ($items.Count -ne 1 -or $items[0].PSIsContainer -or $items[0].Name -cne 'D2SteamFixHelper.exe') {
+        throw "빌드 폴더에는 D2SteamFixHelper.exe만 있어야 합니다. $Path ($($items.Name -join ', '))"
+    }
+}
+
+function Invoke-ExeSelfTest {
+    param([string]$ExePath)
+    $process = [Diagnostics.Process]::new()
+    try {
+        $process.StartInfo.FileName = $ExePath
+        $process.StartInfo.Arguments = '-SelfTest'
+        $process.StartInfo.UseShellExecute = $false
+        $process.StartInfo.CreateNoWindow = $true
+        $process.StartInfo.RedirectStandardError = $true
+        $process.StartInfo.StandardErrorEncoding = [Text.Encoding]::UTF8
+        [void]$process.Start()
+        $detail = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) {
+            throw "D2SteamFixHelper.exe -SelfTest failed with exit code $($process.ExitCode)`n$detail"
+        }
+        Write-Host 'OK: D2SteamFixHelper.exe -SelfTest exited 0'
+    } finally { $process.Dispose() }
+}
+
 $root = Split-Path $PSScriptRoot
-$normalizedVersion = Resolve-NormalizedVersion -RawVersion $Version
+$normalizedVersion = if ($PSBoundParameters.ContainsKey('Version')) {
+    Resolve-NormalizedVersion -RawVersion $Version
+} else {
+    Resolve-NormalizedVersion
+}
+if ($normalizedVersion -eq '0.0.0.0') { throw 'EXE 검증 버전은 0.0.0.0보다 커야 합니다.' }
 $ownBuildDir = [string]::IsNullOrWhiteSpace($OutputDirectory)
 $buildDir = if ($ownBuildDir) {
     Join-Path ([IO.Path]::GetTempPath()) ('d2steamfix-verify-build-' + [guid]::NewGuid().ToString('N'))
@@ -185,6 +200,8 @@ else {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 }
 $batRoot = Join-Path ([IO.Path]::GetTempPath()) ('d2steamfix-verify-bat-' + [guid]::NewGuid().ToString('N'))
+
+Assert-BuildDirectory -Path $buildDir -AllowEmpty
 
 $prevFixturesOnly = $env:D2STEAMFIX_SELFTEST_FIXTURES_ONLY
 try {
@@ -199,34 +216,60 @@ try {
     Write-Host '=== 2. Encoding and EOL checks ==='
     Assert-EncodingAndEol -Path (Join-Path $root 'src\D2SteamFix 설치도우미.bat') -EncodingMode Ascii -EolMode CRLF
     Assert-EncodingAndEol -Path (Join-Path $root 'src\D2SteamFixHelper.ps1') -EncodingMode Utf8Bom -EolMode LF
+    Assert-EncodingAndEol -Path (Join-Path $root 'src\SelfTest.ps1') -EncodingMode Utf8Bom -EolMode LF
     Assert-EncodingAndEol -Path (Join-Path $root 'packaging\Launcher.cs') -EncodingMode Utf8Bom -EolMode LF
     Assert-EncodingAndEol -Path (Join-Path $root 'packaging\Build.ps1') -EncodingMode Utf8Bom -EolMode LF
     Assert-EncodingAndEol -Path (Join-Path $root 'packaging\Verify.ps1') -EncodingMode Utf8Bom -EolMode LF
+    Assert-EncodingAndEol -Path (Join-Path $root 'packaging\Version.ps1') -EncodingMode Utf8Bom -EolMode LF
     Assert-EncodingAndEol -Path (Join-Path $root 'src\사용법 (필독).txt') -EncodingMode Utf8Bom -EolMode CRLF
     Assert-EncodingAndEol -Path (Join-Path $root 'src\개발.md') -EncodingMode Utf8NoBom -EolMode LF
     Assert-EncodingAndEol -Path (Join-Path $root 'README.md') -EncodingMode Utf8NoBom -EolMode LF
+    foreach ($file in 'AGENTS.md', '.editorconfig') {
+        $path = Join-Path $root $file
+        if (Test-Path -LiteralPath $path) { Assert-EncodingAndEol -Path $path -EncodingMode Utf8NoBom -EolMode LF }
+    }
     Assert-EncodingAndEol -Path (Join-Path $root '.github\workflows\ci.yml') -EncodingMode Utf8NoBom -EolMode LF
     Assert-EncodingAndEol -Path (Join-Path $root '.github\workflows\release.yml') -EncodingMode Utf8NoBom -EolMode LF
     Assert-AppIcon -Path (Join-Path $root 'packaging\app.ico')
 
     Write-Host '=== 3. Build.ps1 x2 idempotency and EXE verification ==='
     $buildScript = Join-Path $root 'packaging\Build.ps1'
+    $versionArgs = @()
+    if ($PSBoundParameters.ContainsKey('Version')) { $versionArgs = @('-Version', $normalizedVersion) }
     foreach ($run in 1..2) {
-        & powershell -NoProfile -ExecutionPolicy Bypass -File $buildScript -OutputDirectory $buildDir -Version $normalizedVersion
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $buildScript -OutputDirectory $buildDir @versionArgs
         if ($LASTEXITCODE -ne 0) { throw "Build.ps1 run $run failed with exit code $LASTEXITCODE" }
-        $items = @(Get-ChildItem -LiteralPath $buildDir -Force)
-        if ($items.Count -ne 1 -or $items[0].PSIsContainer -or $items[0].Name -cne 'D2SteamFixHelper.exe') {
-            throw "Expected only D2SteamFixHelper.exe after build $run. Found: $($items.Name -join ', ')"
-        }
+        Assert-BuildDirectory -Path $buildDir
         Write-Host "OK: Build $run produced only D2SteamFixHelper.exe"
     }
 
     $exePath = Join-Path $buildDir 'D2SteamFixHelper.exe'
     $verInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo($exePath)
-    if ([string]::IsNullOrWhiteSpace($verInfo.FileVersion) -or $verInfo.FileVersion -eq '0.0.0.0' -or $verInfo.FileVersion -ne $normalizedVersion) {
+    if ($verInfo.FileVersion -ne $normalizedVersion) {
         throw "Unexpected FileVersion on built EXE: expected '$normalizedVersion', got '$($verInfo.FileVersion)'."
     }
     Write-Host "OK: D2SteamFixHelper.exe FileVersion = $($verInfo.FileVersion)"
+
+    # 테스트한 소스와 EXE에 들어가는 파일이 바이트 단위로 같은지 확인한다.
+    $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exePath))
+    if ($assembly.GetReferencedAssemblies().Name -notcontains 'System.Management.Automation') {
+        throw 'Windows PowerShell in-process host reference missing.'
+    }
+    $resources = @{
+        helper   = 'src\D2SteamFixHelper.ps1'
+        selfTest = 'src\SelfTest.ps1'
+        guide    = 'src\사용법 (필독).txt'
+        appIcon  = 'packaging\app.ico'
+    }
+    foreach ($name in $resources.Keys) {
+        $stream = $assembly.GetManifestResourceStream($name)
+        if (-not $stream) { throw "Embedded resource missing: $name" }
+        try {
+            $hash = (Get-FileHash -LiteralPath (Join-Path $root $resources[$name])).Hash
+            if ((Get-FileHash -InputStream $stream).Hash -ne $hash) { throw "Embedded resource mismatch: $name" }
+        } finally { $stream.Dispose() }
+    }
+    Write-Host 'OK: In-process host and all four embedded resources verified'
 
     Add-Type -AssemblyName System.Drawing
     Assert-EmbeddedIcon $exePath
@@ -244,13 +287,9 @@ try {
         $associatedIcon.Dispose()
     }
 
-    $pSelf = Start-Process -FilePath $exePath -ArgumentList '-SelfTest' -Wait -PassThru
-    if ($pSelf.ExitCode -ne 0) {
-        throw "D2SteamFixHelper.exe -SelfTest failed with exit code $($pSelf.ExitCode)"
-    }
-    Write-Host 'OK: D2SteamFixHelper.exe -SelfTest exited 0'
+    Invoke-ExeSelfTest $exePath
 
-    $pInvalid = Start-Process -FilePath $exePath -ArgumentList '-InvalidFlag' -Wait -PassThru
+    $pInvalid = Start-Process -FilePath $exePath -ArgumentList '-InvalidFlag' -Wait -PassThru -WindowStyle Hidden
     if ($pInvalid.ExitCode -ne 2) {
         throw "D2SteamFixHelper.exe -InvalidFlag expected exit code 2, got $($pInvalid.ExitCode)"
     }

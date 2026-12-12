@@ -1,98 +1,108 @@
 ﻿using System;
-using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Management.Automation;
+using System.Management.Automation.Runspaces;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Windows.Forms;
 
 internal static class Launcher
 {
-    private const string HelperFileName = "D2SteamFixHelper.ps1";
-    private const string GuideFileName = "사용법 (필독).txt";
-    private const string LockFileName = "run.lock";
-    private static readonly TimeSpan StaleRuntimeAge = TimeSpan.FromHours(2);
+    private const string AppId = "SDS.D2SteamFixHelper";
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern int GetCurrentProcessExplicitAppUserModelID([MarshalAs(UnmanagedType.LPWStr)] out string appId);
 
     [STAThread]
     private static int Main(string[] args)
     {
         bool selfTest = args.Length == 1 && String.Equals(args[0], "-SelfTest", StringComparison.OrdinalIgnoreCase);
+        bool guide = args.Length == 1 && String.Equals(args[0], "-Guide", StringComparison.OrdinalIgnoreCase);
+        if (args.Length != 0 && !selfTest && !guide) return 2;
+
         try
         {
-            if (args.Length == 1 && String.Equals(args[0], "-Guide", StringComparison.OrdinalIgnoreCase))
+            // 모든 창이 같은 작업 표시줄 그룹에 속하도록 첫 창을 만들기 전에 설정한다.
+            int result = SetCurrentProcessExplicitAppUserModelID(AppId);
+            if (selfTest)
             {
-                return ShowGuide();
+                string actual;
+                Marshal.ThrowExceptionForHR(result);
+                Marshal.ThrowExceptionForHR(GetCurrentProcessExplicitAppUserModelID(out actual));
+                if (actual != AppId) throw new InvalidOperationException("작업 표시줄 앱 ID가 일치하지 않습니다.");
             }
-            if (args.Length != 0 && !selfTest) return 2;
+            if (guide) return ShowGuide();
 
             string system = Environment.GetFolderPath(Environment.SpecialFolder.System);
-            string stateRoot = Path.Combine(
+            Directory.SetCurrentDirectory(system);
+            // PowerShell 7에서 실행해도 .NET Framework 호스트는 Windows PowerShell 모듈을 먼저 찾는다.
+            string modules = Path.Combine(system, @"WindowsPowerShell\v1.0\Modules");
+            string inherited = Environment.GetEnvironmentVariable("PSModulePath");
+            if (!String.IsNullOrEmpty(inherited))
+                Environment.SetEnvironmentVariable("PSModulePath", modules + Path.PathSeparator + inherited);
+            EnsureSafeDirectory(Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "D2SteamFixHelper");
-            string runtimeRoot = Path.Combine(stateRoot, "runtime");
-            EnsureSafeDirectory(stateRoot);
-            EnsureSafeDirectory(runtimeRoot);
-
-            string dir = Path.Combine(runtimeRoot, "run-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(dir);
-            if (IsReparsePoint(dir))
-            {
-                throw new InvalidOperationException("재분석 지점(심볼릭 링크/정션) 폴더에서는 실행할 수 없습니다: " + dir);
-            }
-
-            string script = Path.Combine(dir, HelperFileName);
-            string guide = Path.Combine(dir, GuideFileName);
-            string lockPath = Path.Combine(dir, LockFileName);
-            FileStream lockStream = null;
-            try
-            {
-                lockStream = new FileStream(lockPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
-                CleanupStaleRuntimeDirs(stateRoot, runtimeRoot, dir);
-                ExtractResource("helper", script);
-                ExtractResource("guide", guide);
-
-                var info = new ProcessStartInfo
-                {
-                    FileName = Path.Combine(system, @"WindowsPowerShell\v1.0\powershell.exe"),
-                    Arguments = "-NoLogo -NoProfile -ExecutionPolicy Bypass -STA -File \"" + script + "\"" +
-                        " -HelperVersion " + Assembly.GetExecutingAssembly().GetName().Version +
-                        (selfTest ? " -SelfTest" : ""),
-                    WorkingDirectory = system,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                using (var child = Process.Start(info))
-                {
-                    if (child == null)
-                    {
-                        throw new InvalidOperationException("PowerShell 프로세스를 시작하지 못했습니다.");
-                    }
-                    child.WaitForExit();
-                    return child.ExitCode;
-                }
-            }
-            finally
-            {
-                if (lockStream != null)
-                {
-                    try
-                    {
-                        lockStream.Dispose();
-                    }
-                    catch
-                    {
-                    }
-                    lockStream = null;
-                }
-                TryDeleteKnownFilesAndEmptyDir(dir);
-            }
+                "D2SteamFixHelper"));
+            return RunHelper(selfTest);
         }
         catch (Exception error)
         {
-            if (selfTest) Console.Error.WriteLine(error.Message);
+            if (selfTest)
+            {
+                // 콘솔이 없는 WinExe에서도 Verify.ps1이 실패 항목을 UTF-8로 읽을 수 있게 한다.
+                using (var writer = new StreamWriter(Console.OpenStandardError(), new UTF8Encoding(false)))
+                    writer.WriteLine(error.ToString());
+            }
             else MessageBox.Show(error.Message, "D2SteamFix 설치 도우미", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
+    }
+
+    private static int RunHelper(bool selfTest)
+    {
+        // WPF 창과 이벤트 처리기가 도우미 EXE의 STA 스레드에서 계속 동작한다.
+        using (var runspace = RunspaceFactory.CreateRunspace())
+        {
+            runspace.ApartmentState = ApartmentState.STA;
+            runspace.ThreadOptions = PSThreadOptions.UseCurrentThread;
+            runspace.Open();
+            var previous = Runspace.DefaultRunspace;
+            try
+            {
+                Runspace.DefaultRunspace = runspace;
+                using (var engine = PowerShell.Create())
+                {
+                    engine.Runspace = runspace;
+                    if (selfTest) engine.AddScript(ReadText("selfTest")).AddStatement();
+                    engine.AddScript(ReadText("helper"))
+                          .AddParameter("HelperVersion", Assembly.GetExecutingAssembly().GetName().Version)
+                          .AddParameter("EmbeddedGuide", ReadText("guide"));
+                    if (selfTest) engine.AddParameter("SelfTest");
+                    engine.Invoke();
+                    if (selfTest && engine.Streams.Error.Count != 0)
+                        throw new InvalidOperationException(engine.Streams.Error[0].ToString());
+
+                    // 기본 런스페이스 호스트는 스크립트의 exit 값을 프로세스로 전달하지 않는다.
+                    object exitCode = runspace.SessionStateProxy.GetVariable("HelperExitCode");
+                    if (exitCode == null) throw new InvalidOperationException("도우미 종료 코드가 없습니다.");
+                    return Convert.ToInt32(exitCode);
+                }
+            }
+            finally { Runspace.DefaultRunspace = previous; }
+        }
+    }
+
+    private static string ReadText(string name)
+    {
+        using (var source = Resource(name))
+        using (var reader = new StreamReader(source, Encoding.UTF8))
+            return reader.ReadToEnd();
     }
 
     private static int ShowGuide()
@@ -102,10 +112,9 @@ internal static class Launcher
         Color bgColor = Color.FromArgb(0x0D, 0x11, 0x18);
         Color surfaceColor = Color.FromArgb(0x13, 0x1A, 0x25);
         Color textColor = Color.FromArgb(0xE6, 0xEC, 0xF5);
-        using (var source = Resource("guide"))
-        using (var reader = new StreamReader(source, Encoding.UTF8))
         using (var guideFont = CreateGuideFont())
-        using (var appIcon = TryLoadAssociatedIcon())
+        using (var iconSource = Resource("appIcon"))
+        using (var appIcon = new Icon(iconSource, SystemInformation.IconSize))
         using (var form = new Form())
         {
             form.SuspendLayout();
@@ -119,10 +128,7 @@ internal static class Launcher
             form.Padding = new Padding(12);
             form.Font = guideFont;
             form.KeyPreview = true;
-            if (appIcon != null)
-            {
-                form.Icon = appIcon;
-            }
+            form.Icon = appIcon;
 
             var box = new TextBox
             {
@@ -134,7 +140,7 @@ internal static class Launcher
                 BackColor = surfaceColor,
                 ForeColor = textColor,
                 Font = guideFont,
-                Text = reader.ReadToEnd()
+                Text = ReadText("guide")
             };
             form.Controls.Add(box);
             form.ResumeLayout(false);
@@ -159,22 +165,6 @@ internal static class Launcher
         return 0;
     }
 
-    private static Icon TryLoadAssociatedIcon()
-    {
-        try
-        {
-            string location = Assembly.GetExecutingAssembly().Location;
-            if (!String.IsNullOrEmpty(location) && File.Exists(location))
-            {
-                return Icon.ExtractAssociatedIcon(location);
-            }
-        }
-        catch
-        {
-        }
-        return null;
-    }
-
     private static Font CreateGuideFont()
     {
         try
@@ -192,15 +182,6 @@ internal static class Launcher
         }
         Font fallback = SystemFonts.MessageBoxFont ?? SystemFonts.DefaultFont;
         return (Font)fallback.Clone();
-    }
-
-    private static void ExtractResource(string name, string destinationPath)
-    {
-        using (var source = Resource(name))
-        using (var output = new FileStream(destinationPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-        {
-            source.CopyTo(output);
-        }
     }
 
     private static void EnsureSafeDirectory(string path)
@@ -227,127 +208,6 @@ internal static class Launcher
     private static bool IsReparsePoint(string path)
     {
         return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
-    }
-
-    private static bool IsRunDirName(string name)
-    {
-        if (String.IsNullOrEmpty(name) || name.Length != 36) return false;
-        if (!name.StartsWith("run-", StringComparison.OrdinalIgnoreCase)) return false;
-        for (int i = 4; i < 36; i++)
-        {
-            char c = name[i];
-            bool isHex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-            if (!isHex) return false;
-        }
-        return true;
-    }
-
-    private static void TryDeleteKnownFile(string path)
-    {
-        try
-        {
-            if (!File.Exists(path)) return;
-            FileAttributes attrs = File.GetAttributes(path);
-            if ((attrs & FileAttributes.ReparsePoint) != 0 || (attrs & FileAttributes.Directory) != 0) return;
-            File.Delete(path);
-        }
-        catch
-        {
-        }
-    }
-
-    private static void TryDeleteKnownFilesAndEmptyDir(string dir)
-    {
-        try
-        {
-            if (!Directory.Exists(dir) || IsReparsePoint(dir)) return;
-            TryDeleteKnownFile(Path.Combine(dir, HelperFileName));
-            TryDeleteKnownFile(Path.Combine(dir, GuideFileName));
-            TryDeleteKnownFile(Path.Combine(dir, LockFileName));
-            Directory.Delete(dir, false);
-        }
-        catch
-        {
-        }
-    }
-
-    private static void CleanupStaleRuntimeDirs(string stateRoot, string runtimeRoot, string currentDir)
-    {
-        try
-        {
-            if (!Directory.Exists(stateRoot) || IsReparsePoint(stateRoot)) return;
-            if (!Directory.Exists(runtimeRoot) || IsReparsePoint(runtimeRoot)) return;
-
-            string currentFull = Path.GetFullPath(currentDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            DateTime cutoffUtc = DateTime.UtcNow - StaleRuntimeAge;
-
-            foreach (string candidate in Directory.GetDirectories(runtimeRoot, "run-*"))
-            {
-                try
-                {
-                    if (!IsRunDirName(Path.GetFileName(candidate))) continue;
-
-                    string candidateFull = Path.GetFullPath(candidate).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-                    if (String.Equals(candidateFull, currentFull, StringComparison.OrdinalIgnoreCase)) continue;
-                    if (IsReparsePoint(candidate)) continue;
-                    if (Directory.GetLastWriteTimeUtc(candidate) > cutoffUtc) continue;
-                    if (!ContainsOnlyKnownRegularFiles(candidate)) continue;
-
-                    string candidateLock = Path.Combine(candidate, LockFileName);
-                    bool lockExisted = File.Exists(candidateLock);
-                    if (lockExisted)
-                    {
-                        FileAttributes lockAttrs = File.GetAttributes(candidateLock);
-                        if ((lockAttrs & FileAttributes.ReparsePoint) != 0 || (lockAttrs & FileAttributes.Directory) != 0) continue;
-                    }
-
-                    bool safeToDelete = false;
-                    using (new FileStream(candidateLock, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
-                    {
-                        if (ContainsOnlyKnownRegularFiles(candidate))
-                        {
-                            TryDeleteKnownFile(Path.Combine(candidate, HelperFileName));
-                            TryDeleteKnownFile(Path.Combine(candidate, GuideFileName));
-                            safeToDelete = true;
-                        }
-                    }
-
-                    if (safeToDelete)
-                    {
-                        TryDeleteKnownFile(candidateLock);
-                        Directory.Delete(candidate, false);
-                    }
-                    else if (!lockExisted)
-                    {
-                        TryDeleteKnownFile(candidateLock);
-                    }
-                }
-                catch
-                {
-                }
-            }
-        }
-        catch
-        {
-        }
-    }
-
-    private static bool ContainsOnlyKnownRegularFiles(string dir)
-    {
-        if (Directory.GetDirectories(dir).Length > 0) return false;
-        foreach (string file in Directory.GetFiles(dir))
-        {
-            FileAttributes attrs = File.GetAttributes(file);
-            if ((attrs & FileAttributes.ReparsePoint) != 0 || (attrs & FileAttributes.Directory) != 0) return false;
-            string name = Path.GetFileName(file);
-            if (!String.Equals(name, HelperFileName, StringComparison.OrdinalIgnoreCase) &&
-                !String.Equals(name, GuideFileName, StringComparison.OrdinalIgnoreCase) &&
-                !String.Equals(name, LockFileName, StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-        }
-        return true;
     }
 
     private static Stream Resource(string name)

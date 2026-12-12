@@ -16,10 +16,13 @@
 [CmdletBinding()]
 param(
     [switch]$SelfTest,
-    [version]$HelperVersion = '2.0.4'
+    [version]$HelperVersion = '2.0.5',
+    [string]$EmbeddedGuide
 )
 
 $ErrorActionPreference = 'Stop'
+$script:HelperExitCode = 0
+$script:Packaged = $PSBoundParameters.ContainsKey('EmbeddedGuide')
 
 # EXE는 빌드 버전을 전달한다. 리비전이 0이면 릴리스 태그처럼 세 자리로 표시한다.
 $script:AppVersion = if ($HelperVersion.Revision -eq 0) { $HelperVersion.ToString(3) } else { $HelperVersion.ToString() }
@@ -33,7 +36,7 @@ $script:GuideUrl    = 'https://github.com/d2checkpoint-com/D2SteamFix#installati
 $script:DownloadUrl = 'https://github.com/d2checkpoint-com/D2SteamFix/releases/latest'
 # 백업은 %LOCALAPPDATA% 에 둔다. 도우미 폴더 옆에 두면 찾기는 쉽지만,
 # 권한 없는 위치에 넣거나 압축을 풀지 않고 실행하면 백업이 실패하거나 사라진다.
-# 위치는 3단계 아래에 그대로 표시하고 눌러서 열 수 있게 해 두었다.
+# 위치는 3단계의 백업 폴더 버튼 위에 마우스를 올려 확인할 수 있다.
 $script:StateDir     = Join-Path $env:LOCALAPPDATA 'D2SteamFixHelper'
 $script:SettingsPath = Join-Path $script:StateDir 'settings.json'
 $script:UsageFile    = [IO.Path]::Combine($PSScriptRoot, '사용법 (필독).txt')
@@ -42,11 +45,7 @@ $script:WindowTitle  = 'D2SteamFix 한국어 설치 도우미'
 $script:MutexName    = 'Local\D2SteamFixHelperKR-SingleInstance'
 
 # ---------------------------------------------------------------------------
-# VDF 파서
-#
-# localconfig.vdf 안에는 앱 ID와 같은 문자열이 실행 옵션과 무관한 위치에도
-# 등장한다. 단순 문자열 검색으로는 엉뚱한 곳을 고치게 되므로 블록 구조를
-# 실제로 따라 내려간다.
+# 도우미 버전 비교와 업데이트 확인
 # ---------------------------------------------------------------------------
 
 function Compare-HelperVersion {
@@ -124,6 +123,11 @@ function Get-LatestReleaseVersion {
     return $result
 }
 
+# ---------------------------------------------------------------------------
+# VDF 파서
+#
+# 앱 ID는 실행 옵션과 무관한 위치에도 등장하므로 블록 구조를 따라 내려간다.
+# ---------------------------------------------------------------------------
 function Skip-VdfWhitespace {
     param([string]$Text, [hashtable]$Cur, [int]$End)
     while ($Cur.i -lt $End) {
@@ -1190,1219 +1194,6 @@ function Save-Settings {
 }
 
 # ---------------------------------------------------------------------------
-# 자체 검사
-# ---------------------------------------------------------------------------
-
-function Invoke-SelfTest {
-    $testTempRoot = [IO.Path]::GetFullPath($env:TEMP)
-    function Test-EmptyString {
-        param($Value)
-        return ($Value -is [string] -and $Value.Length -eq 0)
-    }
-
-    function Assert-Equal {
-        param($Expected, $Actual, [string]$Name)
-        $equal = if (Test-EmptyString $Expected) { Test-EmptyString $Actual } else { [string]$Expected -eq [string]$Actual }
-        if ($equal) {
-            Write-Host ("  [OK]   {0}" -f $Name) -ForegroundColor Green
-            $script:tPass++
-        }
-        else {
-            Write-Host ("  [FAIL] {0}" -f $Name) -ForegroundColor Red
-            Write-Host ("         기대: <{0}>" -f $Expected)
-            Write-Host ("         실제: <{0}>" -f $Actual)
-            $script:tFail++
-        }
-    }
-
-    # 판독 불가와 빈 옵션을 구분한다.
-    function Assert-Null {
-        param($Actual, [string]$Name)
-        if ($null -eq $Actual) {
-            Write-Host ("  [OK]   {0}" -f $Name) -ForegroundColor Green
-            $script:tPass++
-        }
-        else {
-            Write-Host ("  [FAIL] {0}" -f $Name) -ForegroundColor Red
-            Write-Host  "         기대: <null>"
-            Write-Host ("         실제: <{0}>" -f $Actual)
-            $script:tFail++
-        }
-    }
-
-    function Assert-Rejected {
-        param([scriptblock]$Action, [string]$Name)
-        $rejected = $false
-        try { & $Action | Out-Null } catch { $rejected = $true }
-        Assert-Equal $true $rejected $Name
-    }
-
-    $script:tPass = 0
-    $script:tFail = 0
-    Assert-Equal 0 (Compare-HelperVersion $script:AppVersion $HelperVersion.ToString()) "실행 버전과 업데이트 비교 버전 일치 ($script:AppVersion)"
-    foreach ($case in @(
-        @('1.0.5','2.0.0',-1), @('v2.0.0','2.0.0',0), @('2.0.0','2.0.1',-1),
-        @('2.0.2','2.0.10',-1), @('2.1.0','2.0.9',1), @('2.000','2',0)
-    )) {
-        Assert-Equal $case[2] (Compare-HelperVersion $case[0] $case[1]) "버전 비교 $($case[0]) / $($case[1])"
-    }
-    Assert-Null (Compare-HelperVersion '2.x' '2.0.0') '잘못된 현재 버전 거부'
-    Assert-Null (Compare-HelperVersion '2.0' 'v2..0') '잘못된 최신 버전 거부'
-    foreach ($status in 301,302,303,307,308,200,201,304,404) {
-        $response = [pscustomobject]@{ StatusCode = $status; Headers = @{ Location = '/releases/tag/v2.1.0' } }
-        $location = Get-ReleaseRedirectLocation $response
-        if ($status -in 200,201,304,404) { Assert-Null $location "HTTP $status 응답의 Location 무시" }
-        else { Assert-Equal $response.Headers.Location $location "HTTP $status 릴리스 리다이렉트 허용" }
-    }
-    $response = [pscustomobject]@{ StatusCode = 302; Headers = @{ Location = 'https://user@github.com/SDS9386/D2FiX-helper/releases/tag/v2.1.0' } }
-    Assert-Null (Get-ReleaseRedirectLocation $response) '사용자 정보가 있는 릴리스 주소 거부'
-    $response.Headers.Location = 'https://@github.com/SDS9386/D2FiX-helper/releases/tag/v2.1.0'
-    Assert-Null (Get-ReleaseRedirectLocation $response) '빈 사용자 정보가 있는 릴리스 주소 거부'
-    $previousProtocol = [Net.ServicePointManager]::SecurityProtocol
-    $previousUrl = $script:HelperReleasesLatestUrl
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::SystemDefault
-        $script:HelperReleasesLatestUrl = 'invalid'
-        [void](Get-LatestReleaseVersion)
-        Assert-Equal 'SystemDefault' ([Net.ServicePointManager]::SecurityProtocol) '시스템 기본 TLS 정책 보존'
-    } finally {
-        [Net.ServicePointManager]::SecurityProtocol = $previousProtocol
-        $script:HelperReleasesLatestUrl = $previousUrl
-    }
-    Initialize-Wpf
-    Assert-Equal 'STA' ([Threading.Thread]::CurrentThread.GetApartmentState()) 'WPF STA 스레드'
-    $testWindow = [Windows.Markup.XamlReader]::Parse((Get-MainWindowXaml))
-    try {
-        foreach ($controlName in 'cmbAccount','btnUpdate','btnApply','btnRemove','Card1','Card2','Card3','Banner','UpdateBar','LogDrawer','txtLaunch') {
-            Assert-Equal $true ($null -ne $testWindow.FindName($controlName)) "WPF XAML 컨트롤 $controlName"
-        }
-        $testWindow.Icon = New-AppWindowIcon
-        Assert-Equal $true ($testWindow.Icon.Width -gt 0) 'WPF 벡터 엠블럼 생성'
-        $testWindow.Content.Measure([Windows.Size]::new(740, 700))
-        $testWindow.Content.Arrange([Windows.Rect]::new(0, 0, 740, 700))
-        $testCombo = $testWindow.FindName('cmbAccount')
-        [void]$testCombo.ApplyTemplate()
-        Assert-Equal $true ($testCombo.Template.FindName('PART_Popup',$testCombo) -is [Windows.Controls.Primitives.Popup]) '다크 계정 목록 템플릿'
-        Assert-Equal 'Press' ($testCombo.Template.FindName('DropToggle',$testCombo).ClickMode) '계정 선택기는 누르는 즉시 열림'
-        $testCombo.IsEnabled = $false
-        Assert-Equal 0.45 ($testCombo.Template.FindName('ComboRoot',$testCombo).Opacity) '비활성 계정 선택기 밝기'
-        $focusTrigger = $testCombo.Template.Triggers | Where-Object { $_.Property.Name -eq 'IsKeyboardFocusWithin' -and $_.Value }
-        $focusSetter = $focusTrigger.Setters | Where-Object { $_.Property.Name -eq 'BorderBrush' -and $_.TargetName -eq 'KeyboardFocus' }
-        Assert-Equal '#FFEEF3FA' ([string]$focusSetter.Value) '키보드 포커스 시 밝은 테두리'
-    } finally { $testWindow.Close() }
-
-    # 모달 표시와 외부 조회만 대체한 뒤, 실제 메인 창의 상태 갱신 및 클릭 처리기를 실행한다.
-    & {
-        $fixture = @{ Game = $false; Recovery = $false; Notices = @() }
-        function Test-GameFilesPresent { return $fixture.Game }
-        function Test-SteamFixFile { return [pscustomobject]@{ Checked = $true; Blocked = 'steamfix.exe 없음' } }
-        function Get-RecoveryFiles { if ($fixture.Recovery) { 'C:\fixture\steamfix.dat' } }
-        function Get-RunningDestinyFixProcesses {}
-        function Get-LatestReleaseVersion {
-            $nextVersion = '{0}.0.0' -f (([version]$script:AppVersion).Major + 1)
-            return [pscustomobject]@{ Ok = $true; Version = $nextVersion; Url = 'https://example.invalid' }
-        }
-        function Wait-UpdateCheck {
-            $watch = [Diagnostics.Stopwatch]::StartNew()
-            while ($ui.UpdateCheckRunning -and $watch.Elapsed.TotalSeconds -lt 10) {
-                [void]$form.Dispatcher.Invoke([Windows.Threading.DispatcherPriority]::ApplicationIdle, [Action]{})
-                Start-Sleep -Milliseconds 10
-            }
-        }
-        function Show-Note { param($Text,$Title,$Icon); $fixture.Notices += $Text }
-        function Show-WpfDialog {
-            param($Window)
-            $script:SteamPath = 'C:\fixture\Steam'
-            $script:GameDir = 'C:\fixture\Game'
-            try {
-                & $refreshCurrent
-                Assert-Equal '1단계 필요 — 설치 경로 확인' $lblStatus.Text '빈 게임 폴더는 경로 확인 우선'
-                Assert-Equal $false $btnCopy.IsEnabled '빈 게임 폴더에서는 수동 복사 비활성화'
-                $fixture.Game = $true
-                $steam = $script:SteamPath
-                $script:SteamPath = $null
-                & $refreshCurrent
-                Assert-Equal '1단계 필요 — 설치 경로 확인' $lblStatus.Text 'Steam 미탐지 시 경로 확인 우선'
-                $fixture.Recovery = $true
-                & $refreshCurrent
-                Assert-Equal $true ($lblStatus.Text -like '권한 복구 필요*') '복구 차단은 경로 확인보다 우선'
-                Assert-Equal $false ($btnApply.IsEnabled -or $btnCopy.IsEnabled -or $btnRemove.IsEnabled) '복구 중에는 실행 옵션 작업 비활성화'
-                $fixture.Recovery = $false
-                $script:SteamPath = $steam
-                & $refreshCurrent
-                Assert-Equal $true ($lblStatus.Text -like '2단계 필요*') '경로 확인 후 실행 파일 준비 안내'
-                Assert-Equal $true $btnCopy.IsEnabled '계정을 못 찾으면 수동 복사 안내는 유지'
-                Assert-Equal $false $btnApply.IsEnabled '계정 없이 자동 설정 비활성화'
-                $click = [Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent)
-                $btnUpdate.RaiseEvent($click)
-                Wait-UpdateCheck
-                Assert-Equal 'Visible' $UpdateBar.Visibility '신규 릴리스 배너 표시'
-                Assert-Equal $true ($UpdateText.Text.Contains("(현재 v$script:AppVersion)")) '신규 릴리스 배너에 실행 중인 버전 표시'
-                function Get-LatestReleaseVersion { return [pscustomobject]@{ Ok = $false; Error = '연결 실패' } }
-                $btnUpdate.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-                Wait-UpdateCheck
-                Assert-Equal 'Collapsed' $UpdateBar.Visibility '재확인 실패 시 이전 업데이트 배너 숨김'
-                Assert-Equal '' $ui.Release '재확인 실패 시 이전 링크 제거'
-                Assert-Equal '연결 실패' $fixture.Notices[-1] '업데이트 실패 원인 표시'
-                Assert-Equal $true $btnUpdate.IsEnabled '업데이트 실패 후 재시도 허용'
-                function Get-LatestReleaseVersion { return [pscustomobject]@{ Ok = $true; Version = 'v2.x' } }
-                $btnUpdate.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-                Wait-UpdateCheck
-                Assert-Equal 'Collapsed' $UpdateBar.Visibility '비교 불가 버전은 업데이트 배너 숨김'
-                Assert-Equal '릴리스 버전 형식을 확인할 수 없습니다.' $fixture.Notices[-1] '비교 불가 버전 안내'
-                function Get-LatestReleaseVersion {
-                    param($Check)
-                    $timer = [Diagnostics.Stopwatch]::StartNew()
-                    while (-not $Check.Cancelled -and $timer.Elapsed.TotalSeconds -lt 3) { Start-Sleep -Milliseconds 10 }
-                    $Check.SawCancel = $Check.Cancelled
-                }
-                $btnUpdate.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-                $fixture.Check = $ui.Check
-            }
-            finally { $Window.Close() }
-        }
-        $priorSteam = $script:SteamPath
-        $priorGame = $script:GameDir
-        $priorAccount = $script:SelectedAccountId
-        try {
-            Show-MainWindow
-            Assert-Equal $true $fixture.Check.SawCancel '창을 닫으면 진행 중인 업데이트 확인 취소'
-            Assert-Equal 2 $fixture.Notices.Count '창을 닫은 뒤 추가 알림 없음'
-        }
-        finally {
-            $script:SteamPath = $priorSteam
-            $script:GameDir = $priorGame
-            $script:SelectedAccountId = $priorAccount
-        }
-    }
-    Assert-Equal $false (Test-EmptyString $null) '판독 실패는 빈 문자열 단정에서 거부'
-    Assert-Equal $true (Test-EmptyString '') '길이가 0인 실제 문자열만 빈 옵션으로 인정'
-
-    Write-Host "`n== VDF 문자열 이스케이프 ==" -ForegroundColor Cyan
-    Assert-Equal '"\"C:\\Games\\steamfix.exe\" %command%"' `
-        (ConvertTo-VdfString -Value '"C:\Games\steamfix.exe" %command%') '경로와 따옴표 이스케이프'
-    Assert-Equal '"a\tb\nc"' `
-        (ConvertTo-VdfString -Value ("a`tb`nc")) '탭과 줄바꿈 이스케이프'
-    Assert-Equal '"C:\\new\\test"' `
-        (ConvertTo-VdfString -Value 'C:\new\test') '역슬래시 뒤 n/t 경로 이스케이프'
-
-    Write-Host "`n== 구조 파서 (미끼 앱 ID 포함) ==" -ForegroundColor Cyan
-    # 실제 localconfig.vdf 와 동일하게, apps 섹션보다 앞에 같은 앱 ID가
-    # 스칼라 값으로 등장하는 상황을 재현한다.
-    $testDialog = [Windows.Markup.XamlReader]::Parse((Get-HelperDialogXaml))
-    try {
-        $closeButton = $testDialog.FindName('CloseDialog')
-        $available = [Windows.Size]::new(540, 600)
-        $testDialog.Content.Measure($available)
-        $testDialog.Content.Arrange([Windows.Rect]::new(0, 0, 540, 600))
-        Assert-Equal $true ($testDialog.SizeToContent -eq 'Height' -and $closeButton.ActualHeight -gt 0) '안내 창은 96 DPI 논리 단위로 컨트롤 배치'
-        $height = $closeButton.DesiredSize.Height
-        $closeButton.FontSize *= 2
-        $closeButton.Measure($available)
-        Assert-Equal $true ($closeButton.DesiredSize.Height -gt $height) '안내 창 닫기 버튼이 글꼴 크기에 맞춰 조정됨'
-    } finally { $testDialog.Close() }
-
-    # 실제 창과 클립보드를 사용하지 않고 진단 편집 및 오류 복사 동작을 확인한다.
-    & {
-        $dialogTest = @{ Copied = ''; Directory = 'C:\fixture\private' }
-        function Set-DialogClipboardText { param($Text) $dialogTest.Copied = $Text }
-        function Test-SteamFixFile { [pscustomobject]@{ Checked = $true; Note = '검사 완료' } }
-        function Show-WpfDialog {
-            param($Window)
-            try {
-                $box = $Window.FindName('BodyBox')
-                $hint = $Window.FindName('PrivacyHint')
-                $copyButton = $Window.FindName('Copy')
-                if ($Window.Title -eq '오류') {
-                    Assert-Equal $true $box.IsReadOnly '오류 설명은 읽기 전용'
-                    Assert-Equal '오류 복사' $copyButton.Content '오류 복사 버튼 표시'
-                } else {
-                    Assert-Equal $false $box.IsReadOnly '진단 정보 사본은 직접 편집 가능'
-                    $box.Text = '편집한 내용'
-                    $Window.FindName('Check').RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-                    Assert-Equal $false $box.Text.Contains($dialogTest.Directory) '파일 확인 시 지운 경로를 진단 사본에 다시 넣지 않음'
-                    $Window.Content.Measure([Windows.Size]::new(400, 320))
-                    $Window.Content.Arrange([Windows.Rect]::new(0, 0, 400, 320))
-                    Assert-Equal $true ($box.ActualHeight -gt 0 -and $copyButton.ActualHeight -gt 0) '작은 진단 창에서도 본문과 복사 버튼 표시'
-                }
-                $copyButton.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-                if (-not $box.IsReadOnly) {
-                    Assert-Equal 'Visible' $hint.Visibility '파일 확인 및 복사 후에도 개인정보 안내 유지'
-                }
-            } finally { $Window.Close() }
-        }
-        Show-DiagnosticWindow -Report $dialogTest.Directory -GameDir $dialogTest.Directory
-        Assert-Equal ('편집한 내용' + [Environment]::NewLine + '[파일 확인] 검사 완료') $dialogTest.Copied '편집한 진단 사본 복사'
-        Show-Failure -Text '실패' -Detail '상세 정보'
-        Assert-Equal ('실패' + [Environment]::NewLine + '상세 정보') $dialogTest.Copied '오류 설명과 상세 정보 함께 복사'
-    }
-
-    $sample = @"
-"UserLocalConfigStore"
-{
-	"Stats"
-	{
-		"1085660"		"deadbeef1085660"
-	}
-	"Software"
-	{
-		"Valve"
-		{
-			"Steam"
-			{
-				"apps"
-				{
-					"1623730"
-					{
-						"LaunchOptions"		"-DX12"
-					}
-					"1085660"
-					{
-						"Playtime"		"31"
-					}
-				}
-			}
-		}
-	}
-}
-"@
-
-    $apps = Find-VdfBlock -Text $sample -Path @('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps')
-    Assert-Equal $true ($null -ne $apps) 'apps 섹션 탐색'
-
-    $appKeys = @()
-    foreach ($e in (Get-VdfEntries -Text $sample -Start $apps.ContentStart -End $apps.ContentEnd)) {
-        if ($e.Kind -eq 'block') { $appKeys += $e.Key }
-    }
-    Assert-Equal '1623730,1085660' ($appKeys -join ',') 'apps 하위 블록만 열거'
-
-    $urlSample = 'UserLocalConfigStore { Software { Valve { Steam { apps { // }' + [Environment]::NewLine +
-                 '1 { Url http://host } 1085660 { LaunchOptions "-old" } } } } } }'
-    Assert-Equal '-old' (Get-LaunchOptions -Text $urlSample) '주석과 따옴표 없는 URL 뒤의 앱 설정 읽기'
-    Assert-Equal ($urlSample.Replace('-old', '-new')) (Set-LaunchOptionsText $urlSample '-new') 'URL 뒤의 기존 앱을 중복 삽입 없이 수정'
-
-    # 문화권별 문자열 비교가 무시할 수 있는 문자도 별도 키나 파일 이름의 일부다.
-    $similarKeys = 'UserLocalConfigStore { Software { Valve { Steam { apps { 108' + [char]0x200C +
-                   '5660 {} 1085660 { Launch' + [char]0x200C + 'Options "-keep" launchoptions "-old" } } } } } }'
-    $editedKeys = Set-LaunchOptionsText $similarKeys '-new'
-    Assert-Equal $true ([string]::Equals($editedKeys, $similarKeys.Replace('-old','-new'), 'Ordinal')) '비슷한 앱 ID와 실행 옵션 키를 원문 그대로 보존'
-
-    Write-Host "`n== 실행 옵션 기록 ==" -ForegroundColor Cyan
-    $launch = New-LaunchString -GameDir 'C:\Program Files (x86)\Steam\steamapps\common\Destiny 2'
-    Assert-Equal '"C:\Program Files (x86)\Steam\steamapps\common\Destiny 2\steamfix.exe" %command%' $launch '실행 옵션 문자열 생성'
-
-    $updated = Set-LaunchOptionsText -Text $sample -NewValue $launch
-    Assert-Equal $true ($updated -match '"LaunchOptions"\s+"\\"C:\\\\Program Files') '신규 LaunchOptions 삽입'
-    Assert-Equal $true ($updated -match '"deadbeef1085660"') '미끼 스칼라 값 보존'
-    Assert-Equal $true ($updated -match '"LaunchOptions"\s+"-DX12"') '다른 게임 실행 옵션 보존'
-
-    # 삽입한 결과를 다시 파싱해서 왕복 검증
-    $tmp = Join-Path $testTempRoot ('d2sfh-selftest-{0}.vdf' -f ([guid]::NewGuid().ToString('N')))
-    [System.IO.File]::WriteAllText($tmp, $updated, (New-Object System.Text.UTF8Encoding($false)))
-    Assert-Equal $launch (Get-LaunchOptions -LocalConfigPath $tmp) '기록 후 다시 읽기(왕복)'
-
-    # 같은 파일에 두 번 적용해도 중복되지 않아야 한다
-    $twice = Set-LaunchOptionsText -Text $updated -NewValue $launch
-    [System.IO.File]::WriteAllText($tmp, $twice, (New-Object System.Text.UTF8Encoding($false)))
-    Assert-Equal $launch (Get-LaunchOptions -LocalConfigPath $tmp) '두 번 적용해도 값 유지'
-    Assert-Equal 2 ([regex]::Matches($twice, '"LaunchOptions"').Count) 'LaunchOptions 키 중복 없음'
-
-    # \t, \n, C:\new\test 왕복 검증
-    foreach ($pair in @(
-        @{ Val = ("opt`t1`n2"); Label = 'VDF 탭·줄바꿈 왕복' },
-        @{ Val = 'C:\new\test'; Label = 'VDF C:\new\test 왕복' }
-    )) {
-        $vdfRound = Set-LaunchOptionsText -Text $sample -NewValue $pair.Val
-        [System.IO.File]::WriteAllText($tmp, $vdfRound, (New-Object System.Text.UTF8Encoding($false)))
-        Assert-Equal $pair.Val (Get-LaunchOptions -LocalConfigPath $tmp) $pair.Label
-    }
-    $upperEscVdf = $sample -replace '"Playtime"\s+"31"', '"LaunchOptions"		"\N\T"'
-    [System.IO.File]::WriteAllText($tmp, $upperEscVdf, (New-Object System.Text.UTF8Encoding($false)))
-    Assert-Equal 'NT' (Get-LaunchOptions -LocalConfigPath $tmp) '대문자 \N/\T 는 리터럴 유지'
-    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
-
-    Write-Host "`n== 기존 옵션 병합 / 제거 ==" -ForegroundColor Cyan
-    Assert-Equal '"C:\D2\steamfix.exe" %command% -windowed' `
-        (Merge-LaunchOptions -Existing '-windowed' -SteamFixPart '"C:\D2\steamfix.exe" %command%') '기존 옵션 뒤에 유지'
-    Assert-Equal '"C:\New\steamfix.exe" %command%' `
-        (Merge-LaunchOptions -Existing '"C:\Old\steamfix.exe" %command%' -SteamFixPart '"C:\New\steamfix.exe" %command%') '이전 경로 교체'
-    Assert-Equal '-windowed' `
-        (Remove-SteamFixFromOptions -Existing '"C:\D2\steamfix.exe" %command% -windowed') '제거 후 사용자 옵션 유지'
-    Assert-Equal '' `
-        (Remove-SteamFixFromOptions -Existing '"C:\D2\steamfix.exe" %command%') '전체 제거'
-    Assert-Equal '-DX12' `
-        (Remove-SteamFixFromOptions -Existing '-DX12') 'steamfix 없으면 그대로 둠'
-    $otherExe = '"C:\D2\steamfix' + [char]0x200C + '.exe" %command% -dx12'
-    Assert-Equal $otherExe (Remove-SteamFixFromOptions $otherExe) '파일 이름이 비슷한 다른 실행기 보존'
-    Assert-Rejected { Remove-SteamFixFromOptions "$launch $launch -novid" } '중복 실행 경로를 일부만 제거하고 완료로 처리하지 않음'
-    $otherDir = 'C:\D2' + [char]0x200C + '\steamfix.exe'
-    Assert-Equal '경로 변경' (Get-ApplyRecoveryAction '"C:\D2\steamfix.exe" %command%' $otherDir) '이름이 비슷한 다른 게임 폴더 구분'
-
-    Write-Host "`n== 게임 폴더 탐지 (라이브러리를 옮긴 경우) ==" -ForegroundColor Cyan
-    # 게임을 다른 라이브러리로 옮기면 예전 자리에 빈 폴더와 매니페스트가 남을 수 있다.
-    # 폴더 존재만 보면 그 빈 폴더를 잡아 실행 옵션이 엉뚱한 곳을 가리키게 된다.
-    $fakeRoot = Join-Path $testTempRoot ('d2sfh-move-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
-    $oldLib   = Join-Path $fakeRoot 'Steam'
-    $newLib   = Join-Path $fakeRoot 'New[1]Drive'
-    New-Item -ItemType Directory -Path (Join-Path $oldLib 'steamapps\common\Destiny 2') -Force | Out-Null   # 빈 껍데기
-    New-Item -ItemType Directory -Path (Join-Path $newLib 'steamapps\common\Destiny 2') -Force | Out-Null
-    Set-Content -LiteralPath (Join-Path $newLib 'steamapps\common\Destiny 2\destiny2.exe') -Value 'MZ' -Encoding Ascii
-
-    $escOld = $oldLib -replace '\\', '\\'
-    $escNew = $newLib -replace '\\', '\\'
-    $lf = '"libraryfolders"' + "`r`n{`r`n" +
-          "`t`"0`"`r`n`t{`r`n`t`t`"path`"`t`t`"$escOld`"`r`n`t}`r`n" +
-          "`t`"1`"`r`n`t{`r`n`t`t`"path`"`t`t`"$escNew`"`r`n`t}`r`n}"
-    [System.IO.File]::WriteAllText((Join-Path $oldLib 'steamapps\libraryfolders.vdf'), $lf, (New-Object System.Text.UTF8Encoding($false)))
-    # 옛 라이브러리에만 매니페스트가 남아 있는 상황
-    $acfText = '"AppState"' + "`r`n{`r`n`t`"installdir`"`t`t`"Destiny 2`"`r`n}"
-    [System.IO.File]::WriteAllText((Join-Path $oldLib 'steamapps\appmanifest_1085660.acf'), $acfText, (New-Object System.Text.UTF8Encoding($false)))
-
-    $detected = Get-Destiny2Path -SteamPath $oldLib
-    Assert-Equal (Join-Path $newLib 'steamapps\common\Destiny 2') $detected '빈 껍데기 대신 게임이 실제로 있는 폴더를 고름'
-    Assert-Equal $true  (Test-GameFilesPresent -GameDir (Join-Path $newLib 'steamapps\common\Destiny 2')) '게임 있는 폴더는 present'
-    Assert-Equal $false (Test-GameFilesPresent -GameDir (Join-Path $oldLib 'steamapps\common\Destiny 2')) '빈 껍데기는 absent'
-    Assert-Equal $false (Test-GameFilesPresent -GameDir '') '경로가 없으면 absent'
-
-    # steamfix 는 자기 옆에 로그를 만들지 못하면 시작하자마자 죽는다(종료 코드 11).
-    Assert-Equal $true  (Test-FolderWritable -Path (Join-Path $newLib 'steamapps\common\Destiny 2')) '쓸 수 있는 폴더는 writable'
-    Assert-Equal $false (Test-FolderWritable -Path 'Z:\없는드라이브\게임') '없는 경로는 not writable'
-    Assert-Equal $false (Test-FolderWritable -Path '') '빈 경로는 not writable'
-    Assert-Equal 0 (@(Get-ChildItem -LiteralPath (Join-Path $newLib 'steamapps\common\Destiny 2') -Force -Filter '.d2sfh-write-*').Count) '쓰기 검사 파일을 남기지 않음'
-
-    # 대소문자·끝 슬래시가 다른 중복 라이브러리 제거 및 파일 잠금 시 폴백
-    $escOldLower = ($oldLib.ToLower() + '\') -replace '\\', '\\'
-    $lfDup = '"libraryfolders"' + "`r`n{`r`n" +
-             "`t`"0`"`r`n`t{`r`n`t`t`"path`"`t`t`"$escOldLower`"`r`n`t}`r`n" +
-             "`t`"1`"`r`n`t{`r`n`t`t`"path`"`t`t`"$escNew`"`r`n`t}`r`n}"
-    $lfPath = Join-Path $oldLib 'steamapps\libraryfolders.vdf'
-    [System.IO.File]::WriteAllText($lfPath, $lfDup, (New-Object System.Text.UTF8Encoding($false)))
-    Assert-Equal 2 (@(Get-SteamLibraries -SteamPath $oldLib).Count) '대소문자·끝 슬래시가 다른 라이브러리 중복 제거'
-    [IO.File]::WriteAllText($lfPath, $lfDup.Replace($escOldLower, 'C:\\bad|path'))
-    Assert-Equal $newLib @(Get-SteamLibraries -SteamPath $oldLib)[1] '잘못된 항목 뒤의 정상 라이브러리 탐지'
-    [IO.File]::WriteAllText($lfPath, $lfDup)
-
-    $lfLock = [IO.File]::Open($lfPath, 'Open', 'Read', 'None')
-    try {
-        $lockedLibs = @(Get-SteamLibraries -SteamPath $oldLib)
-        Assert-Equal 1 $lockedLibs.Count 'libraryfolders.vdf 잠금 시 기본 Steam 경로로 폴백'
-    } finally { $lfLock.Dispose() }
-
-    $acfLockPath = Join-Path $oldLib 'steamapps\appmanifest_1085660.acf'
-    $outside = [IO.Directory]::CreateDirectory((Join-Path $newLib 'steamapps\outside')).FullName
-    [IO.File]::WriteAllText((Join-Path $outside 'destiny2.exe'), 'fixture')
-    $newManifest = Join-Path $newLib 'steamapps\appmanifest_1085660.acf'
-    [IO.File]::WriteAllText($newManifest, '"AppState" { "installdir" "previous-name" }')
-    Assert-Equal (Join-Path $newLib 'steamapps\common\Destiny 2') (Get-Destiny2Path $newLib) '매니페스트 경로가 사라져도 같은 라이브러리의 게임 탐지'
-    foreach ($unsafe in @('..\outside', $outside, '.\', './', 'foo\..\', '   ')) {
-        [IO.File]::WriteAllText($newManifest, ('"AppState" { "installdir" ' + (ConvertTo-VdfString $unsafe) + ' }'))
-        Assert-Equal (Join-Path $newLib 'steamapps\common\Destiny 2') (Get-Destiny2Path $newLib) "범위 밖 installdir 기본 경로 복구: $unsafe"
-    }
-    [IO.File]::WriteAllText((Join-Path $newLib 'steam.exe'), 'fixture')
-    Assert-Equal $newLib (Select-SteamPath @('', $oldLib, $newLib)) '실행 파일 없는 과거 Steam 경로 건너뛰기'
-    Assert-Equal $newLib (Select-SteamPath @('C:\bad|path', $newLib)) '잘못된 문자가 있는 Steam 후보에서 다음 설치로 전환'
-    & {
-        function Test-Path { throw '취소 후 경로 조회' }
-        Assert-Equal $false (Stop-SteamClient 'C:\fixture' -ShouldCancel { $true }) '창 닫기 요청 시 Steam 종료 즉시 중단'
-    }
-    Assert-Equal $false (Stop-SteamClient '   ') '종료 요청에 Steam 경로가 없으면 바로 실패'
-    [IO.File]::WriteAllText((Join-Path $oldLib 'steam.exe'), 'fixture')
-    Assert-Equal $oldLib (Select-SteamPath @($oldLib, $newLib)) '유효한 Steam 후보 간 우선순위 보존'
-    $acfLock = [IO.File]::Open($acfLockPath, 'Open', 'Read', 'None')
-    try {
-        $detectedLocked = Get-Destiny2Path -SteamPath $oldLib
-        Assert-Equal (Join-Path $newLib 'steamapps\common\Destiny 2') $detectedLocked 'appmanifest 잠금 시 예외 없이 기본 폴더명으로 폴백'
-    } finally { $acfLock.Dispose() }
-
-    Remove-Item -LiteralPath $fakeRoot -Recurse -Force -ErrorAction SilentlyContinue
-
-    Write-Host "`n== 실행 옵션에서 실행 파일 경로 뽑기 ==" -ForegroundColor Cyan
-    Assert-Equal 'C:\Games\Destiny 2\steamfix.exe' `
-        (Get-LaunchOptionExePath -Options '"C:\Games\Destiny 2\steamfix.exe" %command%') '따옴표로 감싼 경로'
-    # 따옴표가 빠지면 스팀은 공백 앞까지를 실행 파일로 본다. 그래서 실패한다.
-    Assert-Equal 'C:\Games\Destiny' `
-        (Get-LaunchOptionExePath -Options 'C:\Games\Destiny 2\steamfix.exe %command%') '따옴표 없으면 공백에서 잘림(실제 실패 재현)'
-    Assert-Equal 'D:\D2\steamfix.exe' `
-        (Get-LaunchOptionExePath -Options '   "D:\D2\steamfix.exe"  %command% -DX12') '앞쪽 공백과 뒤 인자 무시'
-    Assert-Null (Get-LaunchOptionExePath -Options '') '빈 옵션은 null'
-    Assert-Null (Get-LaunchOptionExePath -Options $null) 'null 옵션은 null'
-
-    Write-Host "`n== 진단 정보 생성 ==" -ForegroundColor Cyan
-    $diagRoot = Join-Path $testTempRoot ('d2sfh-diag-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
-    $diagGame = Join-Path $diagRoot 'steamapps\common\Destiny 2'
-    New-Item -ItemType Directory -Path (Join-Path $diagRoot 'steamapps') -Force | Out-Null
-    New-Item -ItemType Directory -Path $diagGame -Force | Out-Null
-    Set-Content -LiteralPath (Join-Path $diagGame 'destiny2.exe') -Value 'MZ' -Encoding Ascii
-
-    $report = Get-DiagnosticReport -SteamPath $diagRoot -GameDir $diagGame -Accounts @()
-    Assert-Equal $true ($report -match '진단 정보')            '머리말 포함'
-    Assert-Equal $true ($report -match 'destiny2\.exe\s*:\s*있음') '게임 파일 있음으로 보고'
-    Assert-Equal $true ($report -match '쓰기 권한\s*:\s*있음')  '쓰기 권한 있음으로 보고'
-    Assert-Equal $true ($report -match 'steamfix\.exe\s*:\s*없음') 'steamfix 없음으로 보고'
-    Assert-Equal $true ($report -match 'steamfix\.log\s*:\s*없음') '로그 없음으로 보고'
-    Assert-Equal $false ($report -match '비밀번호|password')     '민감한 항목 없음'
-
-    # 인터넷에서 받은 파일 표시(Zone.Identifier) 감지와 해제
-    $blockTarget = Join-Path $diagGame 'steamfix.exe'
-    Set-Content -LiteralPath $blockTarget -Value 'MZ' -Encoding Ascii
-    Assert-Equal $false (Test-DownloadMarker -Path $blockTarget) '출처 표시 없음'
-    Set-Content -LiteralPath $blockTarget -Stream 'Zone.Identifier' -Value "[ZoneTransfer]`r`nZoneId=3" -Encoding Ascii
-    Assert-Equal $true  (Test-DownloadMarker -Path $blockTarget) '다운로드 출처 표시 확인'
-    Remove-Item -LiteralPath $blockTarget -Stream 'Zone.Identifier'
-    Assert-Equal $true  ([IO.File]::Exists($blockTarget)) '임시 출처 표시 제거 후 본 파일 보존'
-    Assert-Equal $false (Test-DownloadMarker -Path $blockTarget) '제거 후 표시 없음'
-    Assert-Equal $false (Test-DownloadMarker -Path (Join-Path $diagGame '없는파일.exe')) '없는 파일은 차단 아님'
-
-    $avOk = $true
-    $avResult = $null
-    try { $avResult = Get-InstalledAntivirus } catch { $avOk = $false }
-    Assert-Equal $true  $avOk                    '백신 조회가 예외 없이 끝남'
-    Assert-Equal $true  ($avResult -is [array])  '항목이 하나여도 배열로 반환'
-
-    Remove-Item -LiteralPath $diagRoot -Recurse -Force -ErrorAction SilentlyContinue
-
-    Write-Host "`n== 백업 정리 ==" -ForegroundColor Cyan
-    $bakDir = Join-Path $testTempRoot ('d2sfh-bak-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
-    New-Item -ItemType Directory -Path $bakDir -Force | Out-Null
-    # 오래된 것부터 25개를 만든다. 시각을 직접 지정해 순서를 확실히 한다.
-    for ($n = 1; $n -le 25; $n++) {
-        $f = Join-Path $bakDir ('localconfig-123456789-{0:D2}.vdf.bak' -f $n)
-        Set-Content -LiteralPath $f -Value "backup $n" -Encoding UTF8
-        (Get-Item -LiteralPath $f).LastWriteTime = (Get-Date).AddMinutes(-100 + $n)
-    }
-    # 정리 대상이 아닌 파일도 하나 섞어둔다
-    Set-Content -LiteralPath (Join-Path $bakDir 'settings.json') -Value '{}' -Encoding UTF8
-
-    $removed = Remove-OldBackup -Dir $bakDir -Keep 20
-    $left    = @(Get-ChildItem -LiteralPath $bakDir -Filter 'localconfig-*.vdf.bak' -File)
-    Assert-Equal 5  $removed      '25개 중 5개 삭제'
-    Assert-Equal 20 $left.Count   '20개 보관'
-    Assert-Equal $true ($left.Name -contains 'localconfig-123456789-25.vdf.bak') '가장 최근 백업 보존'
-    Assert-Equal $false ($left.Name -contains 'localconfig-123456789-01.vdf.bak') '가장 오래된 백업 삭제'
-    Assert-Equal $true (Test-Path -LiteralPath (Join-Path $bakDir 'settings.json')) '백업이 아닌 파일은 건드리지 않음'
-    Assert-Equal 0 (Remove-OldBackup -Dir $bakDir -Keep 20) '이미 정리된 폴더는 변화 없음'
-    Remove-Item -LiteralPath $bakDir -Recurse -Force -ErrorAction SilentlyContinue
-
-    Write-Host "`n== 내려받은 파일 형식 검사 ==" -ForegroundColor Cyan
-    Assert-Equal $true (Test-IsExecutable -Path (Join-Path $env:WINDIR 'notepad.exe')) '실행 파일을 실행 파일로 판정'
-    $notExe = Join-Path $testTempRoot ('d2sfh-notexe-{0}.exe' -f ([guid]::NewGuid().ToString('N')))
-    Set-Content -LiteralPath $notExe -Value '<html>404 Not Found</html>' -Encoding UTF8
-    Assert-Equal $false (Test-IsExecutable -Path $notExe) 'HTML 오류 페이지를 걸러냄'
-    Remove-Item $notExe -Force -ErrorAction SilentlyContinue
-    Assert-Equal $false (Test-IsExecutable -Path 'C:\존재하지\않는\경로.exe') '없는 파일은 false'
-
-    Write-Host "`n== 파서 경계 ==" -ForegroundColor Cyan
-    Assert-Null (Find-VdfBlock -Text $sample -Path @('UserLocalConfigStore', 'Software', '없는키')) '없는 경로는 null'
-    Assert-Null (Find-VdfBlock -Text '' -Path @('UserLocalConfigStore')) '빈 텍스트는 null'
-    Assert-Equal '"\\"' (ConvertTo-VdfString -Value '\') '역슬래시 한 개'
-    Assert-Equal '"\""' (ConvertTo-VdfString -Value '"') '따옴표 한 개'
-    Assert-Equal '""'   (ConvertTo-VdfString -Value '') '빈 값'
-
-    # 하위 블록을 토큰 단위로 훑으면 손자 키를 형제로 착각한다. 짝이 맞는 닫는 괄호까지
-    # 건너뛰어야 한다(속도 때문에 고친 적이 있는 부분이라 검사로 못 박아 둔다).
-    $nested = @"
-"root"
-{
-    "a"
-    {
-        "inner"
-        {
-            "deep"      "1"
-        }
-        "x"     "2"
-    }
-    "b"     "3"
-    "c"
-    {
-    }
-}
-"@
-    $rootBlk = Find-VdfBlock -Text $nested -Path @('root')
-    $kinds = @()
-    foreach ($e in (Get-VdfEntries -Text $nested -Start $rootBlk.ContentStart -End $rootBlk.ContentEnd)) {
-        $kinds += ('{0}:{1}' -f $e.Key, $e.Kind)
-    }
-    Assert-Equal 'a:block,b:value,c:block' ($kinds -join ',') '손자 키를 형제로 세지 않음'
-    $innerBlk = Find-VdfBlock -Text $nested -Path @('root', 'a', 'inner')
-    Assert-Equal '1' (@(Get-VdfEntries -Text $nested -Start $innerBlk.ContentStart -End $innerBlk.ContentEnd)[0].Value) '세 단계 아래 값 읽기'
-    $emptyBlk = Find-VdfBlock -Text $nested -Path @('root', 'c')
-    Assert-Equal 0 (@(Get-VdfEntries -Text $nested -Start $emptyBlk.ContentStart -End $emptyBlk.ContentEnd).Count) '빈 블록은 항목 없음'
-
-    Write-Host "`n== 실행 옵션 읽기: 빈 값과 읽기 실패를 구분 ==" -ForegroundColor Cyan
-    # 호출부는 $null 을 '구조를 읽지 못했다'는 오류로 다루고 '' 는 정상으로 본다.
-    # 이 둘이 섞이면 정상 파일을 오류로 알리거나 그 반대가 된다.
-    $writeTmp = {
-        param([string]$Content)
-        $p = Join-Path $testTempRoot ('d2sfh-t-{0}.vdf' -f ([guid]::NewGuid().ToString('N')))
-        [System.IO.File]::WriteAllText($p, $Content, (New-Object System.Text.UTF8Encoding($false)))
-        return $p
-    }
-    $emptyApps = @"
-"UserLocalConfigStore"
-{
-    "Software"
-    {
-        "Valve"
-        {
-            "Steam"
-            {
-                "apps"
-                {
-                }
-            }
-        }
-    }
-}
-"@
-    $tEmpty  = & $writeTmp $emptyApps
-    $tNoKey  = & $writeTmp $sample
-    $tBroken = & $writeTmp '"UserLocalConfigStore"'
-    Assert-Equal '' (Get-LaunchOptions -LocalConfigPath $tEmpty) '앱 블록이 없으면 빈 문자열'
-    Assert-Equal '' (Get-LaunchOptions -LocalConfigPath $tNoKey) 'LaunchOptions 키가 없으면 빈 문자열'
-    Assert-Null     (Get-LaunchOptions -LocalConfigPath $tBroken) '구조를 못 읽으면 null'
-
-    Write-Host "`n== 실행 옵션 쓰기: 앱 블록 신설과 줄바꿈 ==" -ForegroundColor Cyan
-    $probeOpt = '"D:\D2\steamfix.exe" %command%'
-    $newBlock = Set-LaunchOptionsText -Text $emptyApps -NewValue $probeOpt
-    $tNew     = & $writeTmp $newBlock
-    Assert-Equal $probeOpt (Get-LaunchOptions -LocalConfigPath $tNew) '앱 블록을 새로 만들어 기록'
-    Assert-Equal 1 ([regex]::Matches($newBlock, '"1085660"').Count) '앱 블록을 한 번만 만듦'
-
-    # 실제 파일은 CRLF 다. 오프셋 계산이 줄바꿈 길이에 흔들리지 않아야 한다.
-    $crlfText = Set-LaunchOptionsText -Text ($sample -replace "`n", "`r`n") -NewValue $probeOpt
-    $tCrlf    = & $writeTmp $crlfText
-    Assert-Equal $probeOpt (Get-LaunchOptions -LocalConfigPath $tCrlf) 'CRLF 파일에서도 왕복'
-    Assert-Equal $false ($crlfText -match '(?<!\r)\n') 'CRLF 문서에 LF를 섞지 않음'
-    foreach ($source in @($sample, $emptyApps)) {
-        $lfText = Set-LaunchOptionsText -Text ($source.Replace("`r`n", "`n") + "`n") -NewValue $probeOpt
-        Assert-Equal $false ($lfText.Contains("`r")) 'LF 문서에 앱이나 실행 옵션을 추가할 때 LF 유지'
-    }
-
-    $threwNoApps = $false
-    try { [void](Set-LaunchOptionsText -Text "`"UserLocalConfigStore`"`n{`n}" -NewValue $probeOpt) }
-    catch { $threwNoApps = $true }
-    Assert-Equal $true $threwNoApps 'apps 섹션이 없으면 예외로 알림'
-
-    foreach ($p in @($tEmpty, $tNoKey, $tBroken, $tNew, $tCrlf)) { Remove-Item $p -Force -ErrorAction SilentlyContinue }
-
-    Write-Host "`n== 병합 / 제거 추가 경우 ==" -ForegroundColor Cyan
-    Assert-Equal '"C:\New\steamfix.exe" %command% -windowed' `
-        (Merge-LaunchOptions -Existing '"C:\Old\steamfix.exe" %command% -windowed' `
-                             -SteamFixPart '"C:\New\steamfix.exe" %command%') '경로는 교체하고 사용자 옵션은 유지'
-    Assert-Equal '"C:\New\steamfix.exe" %command%' `
-        (Merge-LaunchOptions -Existing 'C:\Old\steamfix.exe %command%' `
-                             -SteamFixPart '"C:\New\steamfix.exe" %command%') '따옴표 없이 저장된 옛 설정도 교체'
-    Assert-Equal '"C:\New\steamfix.exe" %command%' `
-        (Merge-LaunchOptions -Existing '' -SteamFixPart '"C:\New\steamfix.exe" %command%') '기존이 비어 있으면 그대로'
-    Assert-Equal '-DX12' (Remove-SteamFixFromOptions -Existing 'C:\D2\steamfix.exe %command% -DX12') '따옴표 없는 설정도 제거'
-    Assert-Equal ''      (Remove-SteamFixFromOptions -Existing '') '빈 값은 빈 값'
-
-    Write-Host "`n== 계정 목록 (가짜 userdata) ==" -ForegroundColor Cyan
-    # MostRecent 키가 없는 Steam 버전이 있어 AutoLogin 도 함께 본다. 그 분기를 못 박는다.
-    $accRoot = Join-Path $testTempRoot ('d2sfh-acc-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
-    foreach ($id in @('11111111', '22222222', '44444444', '0')) {
-        New-Item -ItemType Directory -Path (Join-Path $accRoot "userdata\$id\config") -Force | Out-Null
-        Set-Content -LiteralPath (Join-Path $accRoot "userdata\$id\config\localconfig.vdf") -Value '"UserLocalConfigStore"' -Encoding UTF8
-    }
-    New-Item -ItemType Directory -Path (Join-Path $accRoot 'userdata\33333333') -Force | Out-Null   # config 폴더 없음
-    New-Item -ItemType Directory -Path (Join-Path $accRoot 'config') -Force | Out-Null
-    $loginUsers = @"
-"users"
-{
-    "76561197971376839"
-    {
-        "AccountName"       "old_account"
-    }
-    "76561197982487950"
-    {
-        "PersonaName"       "가디언"
-        "AutoLogin"     "1"
-    }
-}
-"@
-    [System.IO.File]::WriteAllText((Join-Path $accRoot 'config\loginusers.vdf'), $loginUsers,
-                                   (New-Object System.Text.UTF8Encoding($false)))
-
-    $hiddenConfig = Join-Path $accRoot 'userdata\44444444\config\localconfig.vdf'
-    $attributes = [IO.File]::GetAttributes($hiddenConfig)
-    try {
-        [IO.File]::SetAttributes($hiddenConfig, ($attributes -bor [IO.FileAttributes]::Hidden))
-        $accList = @(Get-SteamAccounts -SteamPath $accRoot)
-    } finally { [IO.File]::SetAttributes($hiddenConfig, $attributes) }
-    Assert-Equal $true ($accList.LocalConfig -contains $hiddenConfig) '읽을 수 있는 숨김 localconfig 계정 인식'
-    Assert-Equal 3 $accList.Count '계정 0 번과 config 없는 폴더는 제외'
-    Assert-Equal '22222222' $accList[0].AccountId 'AutoLogin 계정을 맨 앞에'
-    Assert-Equal '가디언'   $accList[0].Label     'PersonaName 을 이름으로'
-    Assert-Equal 'old_account' (($accList | Where-Object { $_.AccountId -eq '11111111' }).Label) `
-        'PersonaName 이 없으면 AccountName'
-    Assert-Equal '계정 44444444' (($accList | Where-Object { $_.AccountId -eq '44444444' }).Label) `
-        'loginusers 에 없으면 계정 번호로 표시'
-    Assert-Equal 0 (@(Get-SteamAccounts -SteamPath (Join-Path $accRoot 'userdata\33333333')).Count) `
-        'userdata 가 없는 경로는 빈 목록'
-    $metaLock = [IO.File]::Open((Join-Path $accRoot 'config\loginusers.vdf'), 'Open', 'Read', 'None')
-    try {
-        $namesUnavailable = $false
-        $unnamed = @(Get-SteamAccounts $accRoot -LoginReadFailed ([ref]$namesUnavailable))
-        Assert-Equal $true $namesUnavailable '계정 메타데이터 잠금 보고'
-        Assert-Equal 3 $unnamed.Count '계정 메타데이터 잠금 시 계정 목록 유지'
-        Assert-Equal ('계정 ' + $unnamed[0].AccountId) $unnamed[0].Label '계정 이름 대신 숫자 ID 표시'
-    } finally { $metaLock.Dispose() }
-
-    # MostRecent "1" 이 뒤에 나오는 AutoLogin "1" 보다 우선해야 한다
-    $loginPriority = @"
-"users"
-{
-    "76561197971376839"
-    {
-        "PersonaName"       "최근계정"
-        "MostRecent"        "1"
-        "Timestamp"         "1700000100"
-    }
-    "76561197982487950"
-    {
-        "PersonaName"       "자동로그인"
-        "AutoLogin"         "1"
-        "Timestamp"         "1700000200"
-    }
-}
-"@
-    [System.IO.File]::WriteAllText((Join-Path $accRoot 'config\loginusers.vdf'), $loginPriority,
-                                   (New-Object System.Text.UTF8Encoding($false)))
-    $prioList = @(Get-SteamAccounts -SteamPath $accRoot)
-    Assert-Equal '11111111' $prioList[0].AccountId 'MostRecent "1" 이 뒤의 AutoLogin "1" 보다 우선'
-    Assert-Equal $true $prioList[0].IsMostRecent 'MostRecent 계정 IsMostRecent 참'
-
-    # 같은 AutoLogin 등급이면 Timestamp 가 더 큰 계정을 우선
-    $loginTie = @"
-"users"
-{
-    "76561197971376839"
-    {
-        "PersonaName"       "더최근"
-        "AutoLogin"         "1"
-        "Timestamp"         "1700000300"
-    }
-    "76561197982487950"
-    {
-        "PersonaName"       "더이전"
-        "AutoLogin"         "1"
-        "Timestamp"         "1700000100"
-    }
-}
-"@
-    [System.IO.File]::WriteAllText((Join-Path $accRoot 'config\loginusers.vdf'), $loginTie,
-                                   (New-Object System.Text.UTF8Encoding($false)))
-    $tieList = @(Get-SteamAccounts -SteamPath $accRoot)
-    Assert-Equal '11111111' $tieList[0].AccountId '동률 시 더 높은 Timestamp 계정이 우선'
-
-    # 사용할 수 없는 계정(config/localconfig.vdf 없음)의 MostRecent "1" 이 유효 계정의 AutoLogin "1" 을 가리지 않아야 한다
-    (Get-Item -LiteralPath (Join-Path $accRoot 'userdata\22222222\config\localconfig.vdf')).LastWriteTime = (Get-Date).AddMinutes(-10)
-    (Get-Item -LiteralPath (Join-Path $accRoot 'userdata\44444444\config\localconfig.vdf')).LastWriteTime = (Get-Date).AddMinutes(10)
-    $loginMissingWinner = @"
-"users"
-{
-    "76561197993599061"
-    {
-        "PersonaName"       "없는계정"
-        "MostRecent"        "1"
-        "Timestamp"         "1700000999"
-    }
-    "76561197982487950"
-    {
-        "PersonaName"       "유효자동로그인"
-        "AutoLogin"         "1"
-        "Timestamp"         "1700000100"
-    }
-    "76561198004710172"
-    {
-        "PersonaName"       "표시없음계정"
-    }
-}
-"@
-    [System.IO.File]::WriteAllText((Join-Path $accRoot 'config\loginusers.vdf'), $loginMissingWinner,
-                                   (New-Object System.Text.UTF8Encoding($false)))
-    $availList = @(Get-SteamAccounts -SteamPath $accRoot)
-    Assert-Equal '22222222' $availList[0].AccountId '미존재 계정의 MostRecent "1" 을 제외하고 유효한 AutoLogin "1" 계정을 맨 앞에'
-    Assert-Equal $true $availList[0].IsMostRecent '유효한 AutoLogin "1" 계정이 IsMostRecent 참'
-
-    Remove-Item -LiteralPath $accRoot -Recurse -Force -ErrorAction SilentlyContinue
-
-    Write-Host "`n== 경로 표기 복원 ==" -ForegroundColor Cyan
-    $caseRoot = Join-Path $testTempRoot ('d2sfh-case-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
-    New-Item -ItemType Directory -Path (Join-Path $caseRoot 'MiXeDcAsE') -Force | Out-Null
-    Assert-Equal 'MiXeDcAsE' `
-        (Split-Path (Get-CanonicalPath -Path (Join-Path $caseRoot 'MiXeDcAsE').ToLower()) -Leaf) `
-        '소문자로 들어온 경로를 디스크 표기로'
-    Assert-Equal 'Z:\없는\경로' (Get-CanonicalPath -Path 'Z:\없는\경로') '없는 경로는 준 대로 돌려줌'
-    Assert-Equal 1 (@(Get-SteamLibraries -SteamPath $caseRoot).Count) 'libraryfolders.vdf 가 없으면 Steam 경로만'
-    Remove-Item -LiteralPath $caseRoot -Recurse -Force -ErrorAction SilentlyContinue
-
-    Assert-Equal $true ((Test-SteamRunning) -is [bool]) 'Steam 실행 여부는 참/거짓으로 반환'
-
-    Write-Host "`n== 백업 만들기와 설정 저장 ==" -ForegroundColor Cyan
-    # 실제 백업 폴더를 건드리지 않도록 저장 위치만 임시로 갈아 끼운다.
-    $savedStateDir     = $script:StateDir
-    $savedSettingsPath = $script:SettingsPath
-    $stateRoot = Join-Path $testTempRoot ('d2sfh-state-{0}' -f ([guid]::NewGuid().ToString('N').Substring(0, 8)))
-    $script:StateDir     = $stateRoot
-    $script:SettingsPath = Join-Path $stateRoot 'settings.json'
-    try {
-        $srcVdf = Join-Path $testTempRoot ('d2sfh-src-{0}.vdf' -f ([guid]::NewGuid().ToString('N')))
-        [System.IO.File]::WriteAllText($srcVdf, '옛 내용', (New-Object System.Text.UTF8Encoding($false)))
-        (Get-Item -LiteralPath $srcVdf).LastWriteTime = (Get-Date).AddDays(-10)
-
-        $saved = Save-LocalConfig -Path $srcVdf -Text '새 내용' -ExpectedText '옛 내용' -AccountId '12345678'
-        Assert-Equal $true ((Split-Path $saved.Path -Leaf) -match '^localconfig-12345678-\d{8}-\d{6}-[0-9a-f]{32}\.vdf\.bak$') `
-            '백업 이름에 계정과 날짜·시각'
-        Assert-Equal '옛 내용' ([System.IO.File]::ReadAllText($saved.Path)) '백업에는 바뀌기 전 내용'
-        Assert-Equal '새 내용' ([System.IO.File]::ReadAllText($srcVdf)) '원본에는 새 내용'
-        # Copy-Item 은 원본의 옛 시각까지 복사한다. 그대로 두면 정리가 새 백업을 먼저 지운다.
-        Assert-Equal $true ((Get-Item -LiteralPath $saved.Path).LastWriteTime -gt (Get-Date).AddMinutes(-5)) `
-            '백업 시각을 지금으로 다시 찍음'
-        $head = [System.IO.File]::ReadAllBytes($srcVdf)[0..2]
-        Assert-Equal $false (($head[0] -eq 0xEF) -and ($head[1] -eq 0xBB) -and ($head[2] -eq 0xBF)) `
-            '기록한 파일에 BOM 을 붙이지 않음'
-        Assert-Equal 0 $saved.Removed '백업이 적으면 지우지 않음'
-        $conflict = $false
-        try { Save-LocalConfig $srcVdf '다른 내용' '12345678' '옛 내용' } catch { $conflict = $true }
-        Assert-Equal $true $conflict '이전 내용이 달라지면 저장 중단'
-        Assert-Equal '새 내용' ([IO.File]::ReadAllText($srcVdf)) '충돌 시 원본 보존'
-        $next = Save-LocalConfig $srcVdf '다음 내용' '12345678' '새 내용'
-        Assert-Equal $false ($saved.Path -eq $next.Path) '연속 저장 시 백업 분리'
-        $normalBackups = @(Get-ChildItem -LiteralPath $stateRoot -Filter '*.bak').Count
-        $noChangeStamp = [IO.File]::GetLastWriteTimeUtc($srcVdf)
-        foreach ($attempt in 1..20) { $unchanged = Save-LocalConfig $srcVdf '다음 내용' '12345678' '다음 내용' }
-        Assert-Equal $false $unchanged.Changed '동일 내용 20회 재저장 생략'
-        Assert-Equal $noChangeStamp.Ticks ([IO.File]::GetLastWriteTimeUtc($srcVdf).Ticks) '동일 내용 재적용 시 수정 시각 보존'
-        Assert-Equal $normalBackups @(Get-ChildItem -LiteralPath $stateRoot -Filter '*.bak').Count '동일 내용 재적용 시 기존 백업 보존'
-
-        $locked = [IO.File]::Open($srcVdf, 'Open', 'Read', 'Read')
-        try {
-            $failed = 0
-            foreach ($attempt in 1..22) {
-                try { Save-LocalConfig $srcVdf '변경 시도' '12345678' '다음 내용' } catch { $failed++ }
-            }
-        } finally { $locked.Dispose() }
-        Assert-Equal 22 $failed '교체 잠금 시 모든 저장 실패'
-        Assert-Equal $normalBackups @(Get-ChildItem -LiteralPath $stateRoot -Filter '*.bak').Count '저장 실패로 백업 수가 늘어나지 않음'
-        Assert-Equal '옛 내용' ([IO.File]::ReadAllText($saved.Path)) '반복 실패 시 정상 백업 보호'
-
-        $otherPath = Join-Path $stateRoot 'editor.vdf'
-        [IO.File]::WriteAllText($otherPath, '동시 편집', [Text.Encoding]::Unicode)
-        $otherHash = (Get-FileHash -LiteralPath $otherPath).Hash
-        # 검사용 스냅샷을 읽은 직후 두 번째 편집기가 경로를 교체하도록 순서를 고정한다.
-        $realReader = (Get-Command Read-LocalConfig).ScriptBlock
-        $message = & {
-            function Read-LocalConfig {
-                param([string]$Path)
-                $snapshot = & $realReader $Path
-                [IO.File]::Replace($otherPath, $Path, [System.Management.Automation.Language.NullString]::Value)
-                return $snapshot
-            }
-            try { Save-LocalConfig $srcVdf '도우미 내용' '12345678' '다음 내용' } catch { $_.Exception.Message }
-        }
-        $recovery = @(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($srcVdf)) -Filter 'localconfig-12345678-*.recovery' |
-            Where-Object { $message -like '*충돌*' -and $message.Contains($_.FullName) })
-        Assert-Equal 1 $recovery.Count '동시 교체 감지 및 실제 복구 경로 안내'
-        if ($recovery.Count -eq 1) {
-            Assert-Equal $otherHash (Get-FileHash -LiteralPath $recovery[0].FullName).Hash '다른 편집기 바이트와 BOM 보존'
-            [IO.File]::Delete($recovery[0].FullName)
-        }
-        Assert-Equal '도우미 내용' ([IO.File]::ReadAllText($srcVdf)) '충돌 후 자동 재교체 없음'
-
-        # 백업 확정 후 .recovery 파일에 FileShare.Read 잠금이 걸려 있어도 거짓 실패를 내지 않아야 한다.
-        $realMoveBackup = (Get-Command Move-LocalConfigBackup).ScriptBlock
-        $script:testRecoveryLock = $null
-        $script:testRecoveryPath = $null
-        try {
-            $lockedSave = & {
-                function Move-LocalConfigBackup {
-                    param([string]$SourcePath, [string]$DestinationPath)
-                    & $realMoveBackup $SourcePath $DestinationPath
-                    $cand = @(Get-ChildItem -LiteralPath ([IO.Path]::GetDirectoryName($srcVdf)) -Filter 'localconfig-12345678-*.recovery' | Select-Object -First 1)
-                    if ($cand.Count -eq 1) {
-                        $script:testRecoveryPath = $cand[0].FullName
-                        $script:testRecoveryLock = [IO.File]::Open($cand[0].FullName, 'Open', 'Read', 'Read')
-                    }
-                }
-                Save-LocalConfig -Path $srcVdf -Text '복구잠금후내용' -ExpectedText '도우미 내용' -AccountId '12345678'
-            }
-            Assert-Equal $true ($null -ne $script:testRecoveryLock) '.recovery 파일에 FileShare.Read 잠금 생성 확인'
-            Assert-Equal $true $lockedSave.Changed '.recovery 삭제 잠금에도 커밋 성공으로 반환'
-            Assert-Equal '복구잠금후내용' ([IO.File]::ReadAllText($srcVdf)) '.recovery 삭제 잠금 시에도 본 파일 커밋 유지'
-            Assert-Equal $true ([IO.File]::Exists($lockedSave.Path)) '.recovery 삭제 잠금 시에도 백업 확정 유지'
-        }
-        finally {
-            if ($script:testRecoveryLock) { $script:testRecoveryLock.Dispose(); $script:testRecoveryLock = $null }
-            if ($script:testRecoveryPath) { Remove-Item -LiteralPath $script:testRecoveryPath -Force -ErrorAction SilentlyContinue; $script:testRecoveryPath = $null }
-        }
-        for ($n = 1; $n -le $script:BackupKeep; $n++) {
-            $future = Join-Path $stateRoot "localconfig-future-$n.vdf.bak"
-            [IO.File]::WriteAllText($future, 'fixture')
-            [IO.File]::SetLastWriteTimeUtc($future, [datetime]::UtcNow.AddDays($n))
-        }
-        $afterRollback = Save-LocalConfig $srcVdf '시계 변경 후' '12345678' '복구잠금후내용'
-        Assert-Equal $true ([IO.File]::Exists($afterRollback.Path)) '이전 백업 날짜가 미래여도 방금 저장한 백업 보존'
-        Assert-Equal $script:BackupKeep @(Get-ChildItem -LiteralPath $stateRoot -Filter '*.bak').Count '시계 변경 후에도 백업 보관 개수 유지'
-        Remove-Item $srcVdf -Force -ErrorAction SilentlyContinue
-
-        Save-Settings ([pscustomobject]@{ GameDir = 'D:\내 게임\Destiny 2' })
-        Assert-Equal 'D:\내 게임\Destiny 2' (Get-Settings).GameDir '설정 저장 후 다시 읽기'
-        foreach ($invalidPath in @('..\game', 'C:\bad|path', 123, @('C:\game'))) {
-            Save-Settings ([pscustomobject]@{ GameDir = $invalidPath })
-            Assert-Null (Get-Settings) '잘못된 수동 경로는 무시하고 자동 탐지 허용'
-        }
-        Set-Content -LiteralPath $script:SettingsPath -Value '{ 망가진' -Encoding UTF8
-        Assert-Null (Get-Settings) '깨진 설정 파일은 null (예외 아님)'
-        Remove-Item -LiteralPath $script:SettingsPath -Force -ErrorAction SilentlyContinue
-        Assert-Null (Get-Settings) '설정 파일이 없으면 null'
-    }
-    finally {
-        $script:StateDir     = $savedStateDir
-        $script:SettingsPath = $savedSettingsPath
-        Remove-Item -LiteralPath $stateRoot -Recurse -Force -ErrorAction SilentlyContinue
-    }
-
-    Write-Host "`n== 종료 코드 해설 ==" -ForegroundColor Cyan
-    Assert-Equal '종료 코드 10 — 올바르지 않은 실행 인자' (Get-ExitCodeNote -Code 10) '코드 10 (잘못된 실행 인자)'
-    Assert-Equal '종료 코드 13 — 다른 SteamFix 나 Destiny 2 가 이미 실행 중' (Get-ExitCodeNote -Code 13) '코드 13'
-    Assert-Equal '종료 코드 없음' (Get-ExitCodeNote -Code $null) '코드가 없을 때'
-    Assert-Equal $true ((Get-ExitCodeNote -Code 99) -match '적혀 있지 않은') '문서에 없는 코드도 문장으로'
-    Assert-Null (Get-ExitCodeHint -Code 10) '정상 코드에는 조치 안내 없음'
-    Assert-Equal $true ((Get-ExitCodeHint -Code 13) -match '끄고') '코드 13 에는 조치 안내'
-    # 원본 docs/EXIT_CODES.md 의 9개(18 은 문서에 없음)가 빠지지 않았는지 본다.
-    foreach ($code in @(10, 11, 12, 13, 14, 15, 16, 17, 19)) {
-        Assert-Equal $false ((Get-ExitCodeNote -Code $code) -match '적혀 있지 않은') ('코드 {0} 해설 있음' -f $code)
-    }
-
-    Write-Host "`n== 실행하지 않는 파일 확인 및 복구 상태 ==" -ForegroundColor Cyan
-    $applyRoot = Join-Path $testTempRoot ('d2sfh-apply-{0}' -f [guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Path $applyRoot -Force | Out-Null
-    try {
-        Assert-Equal $false (Test-SteamFixFile -GameDir '').Checked '경로가 없으면 확인하지 않음'
-        Assert-Equal $true ((Test-SteamFixFile -GameDir $applyRoot).Blocked -match '없습니다') '파일 누락 안내'
-        # MZ뿐인 파일도 실행하지 않고 헤더만 검사한다. 실행 검증으로 오인하지 않는다.
-        $testExe = Join-Path $applyRoot 'steamfix.exe'
-        [IO.File]::WriteAllText($testExe, 'MZ')
-        Assert-Null (Test-SteamFixFile -GameDir $applyRoot).Blocked '헤더 검사 중 파일을 실행하지 않음'
-        Assert-Equal $true ((Test-SteamFixFile -GameDir $applyRoot).Note -match '확인하지 않았습니다') '검사 한계 안내'
-        [IO.File]::WriteAllText($testExe, 'invalid')
-        Assert-Equal $true ((Test-SteamFixFile -GameDir $applyRoot).Blocked -match 'MZ') '잘못된 헤더 안내'
-        Assert-Equal 0 @(Get-RecoveryFiles -GameDir $applyRoot).Count '복구 파일 없음'
-        foreach ($name in @('steamfix.dat', 'steamfix.dat.tmp', 'steamfix.dat.old')) {
-            [IO.File]::WriteAllText((Join-Path $applyRoot $name), 'backup')
-        }
-        $options = '"' + $testExe + '" %command%'
-        Assert-Equal 3 @(Get-RecoveryFiles -Options $options).Count '실행 옵션의 실제 폴더 확인'
-        Assert-Equal 3 @(Get-RecoveryFiles -GameDir $applyRoot -Options $options).Count '같은 폴더는 중복하지 않음'
-        $lowerOptions = '"' + (Join-Path $applyRoot.ToLower() 'steamfix.exe') + '" %command%'
-        Assert-Equal 3 @(Get-RecoveryFiles -GameDir $applyRoot -Options $lowerOptions).Count '대소문자만 다른 같은 폴더는 중복하지 않음'
-        Assert-Equal 3 @(Get-RecoveryFiles -GameDir $applyRoot -Options 'other.exe').Count '탐지 폴더도 확인'
-        Assert-Equal 3 @(Get-RecoveryFiles -GameDir $applyRoot -Options $null).Count '실행 옵션을 못 읽어도 탐지 폴더의 복구 파일 확인'
-        Assert-Equal 'backup' ([IO.File]::ReadAllText((Join-Path $applyRoot 'steamfix.dat'))) '복구 파일 보존'
-
-        # Steam 잠금 예외 판별: 공유/잠금 위반 HRESULT(0x80070020, 0x80070021)만 참, 그 외 IOException 은 거짓이어야 한다.
-        Assert-Equal $true  (Test-SteamLockException (New-Object System.IO.IOException('lock', -2147024863))) 'ERROR_LOCK_VIOLATION(0x80070021) 은 Steam 잠금'
-        Assert-Equal $false (Test-SteamLockException (New-Object System.IO.IOException('other'))) '일반 IOException 은 Steam 잠금으로 오판하지 않음'
-        Assert-Equal $false (Test-SteamLockException ([System.IO.FileNotFoundException]::new('missing'))) 'FileNotFoundException 은 잠금으로 오판하지 않음'
-        Assert-Equal $false (Test-SteamLockException ([System.IO.DirectoryNotFoundException]::new('missing dir'))) 'DirectoryNotFoundException 은 잠금으로 오판하지 않음'
-        Assert-Equal $false (Test-SteamLockException ([System.IO.PathTooLongException]::new('too long'))) 'PathTooLongException 은 잠금으로 오판하지 않음'
-        $lockProbeFile = Join-Path $applyRoot 'lockprobe.vdf'
-        [IO.File]::WriteAllText($lockProbeFile, 'probe')
-        $lockStream = [IO.File]::Open($lockProbeFile, 'Open', 'Read', 'None')
-        try {
-            $caughtLockEx = $null
-            try { [void][IO.File]::ReadAllBytes($lockProbeFile) } catch { $caughtLockEx = $_.Exception }
-            Assert-Equal $true (Test-SteamLockException $caughtLockEx) '실제 공유 위반(0x80070020, MethodInvocationException 래핑)은 잠금으로 판별'
-        }
-        finally { $lockStream.Dispose() }
-        $caughtMissingEx = $null
-        try { [void][IO.File]::ReadAllBytes((Join-Path $applyRoot 'does-not-exist.vdf')) } catch { $caughtMissingEx = $_.Exception }
-        Assert-Equal $false (Test-SteamLockException $caughtMissingEx) '실제 누락 파일(MethodInvocationException 래핑)은 잠금으로 오판하지 않음'
-
-        # 잘못된 경로가 실행 옵션에 있어도 예외나 현재 작업 폴더(CWD) 오탐 없이 처리되고 되돌릴 수 있어야 한다.
-        [IO.File]::WriteAllText((Join-Path $applyRoot 'steamfix.log'), 'cwd-log')
-        Push-Location -LiteralPath $applyRoot
-        try {
-            foreach ($badOpt in @('\\steamfix.exe %command%', '"C:\bad|dir\steamfix.exe" %command%')) {
-                $badState = Get-ConfiguredSteamFix $badOpt
-                Assert-Equal $true ($null -ne $badState) ('잘못된 경로 래퍼 인식: ' + $badOpt)
-                Assert-Null $badState.LogPath ('잘못된 경로는 CWD 로그를 참조하지 않음: ' + $badOpt)
-                Assert-Equal $false $badState.HasLog ('잘못된 경로 HasLog 거짓: ' + $badOpt)
-                Assert-Equal 0 @(Get-RecoveryFiles -Options $badOpt).Count ('잘못된 경로는 CWD 복구 파일을 오탐하지 않음: ' + $badOpt)
-                Assert-Equal '-novid' (Remove-SteamFixFromOptions ($badOpt + ' -novid')) ('잘못된 경로도 되돌리기 가능: ' + $badOpt)
-            }
-        }
-        finally { Pop-Location }
-
-        # 복구 차단 안내 문구: 실행 중 프로세스 유무에 따라 안내가 달라져야 한다.
-        $msgRunning = Get-RecoveryBlockMessage -RecoveryFiles @((Join-Path $applyRoot 'steamfix.dat')) -RunningProcesses @('destiny2', 'steamfix')
-        Assert-Equal $true ($msgRunning -match 'destiny2' -and $msgRunning -match 'steamfix') '실행 중 복구 안내에 프로세스 이름 표시'
-        Assert-Equal $true ($msgRunning -match '정상 종료' -and $msgRunning -match '직접 삭제하지 마세요') '실행 중 복구 안내에 정상 종료 지침 포함'
-        Assert-Equal $false ($msgRunning -match 'Win\+R') '실행 중 복구 안내에는 미실행 전용 탐색기 안내를 섞지 않음'
-
-        $msgStopped = Get-RecoveryBlockMessage -RecoveryFiles @((Join-Path $applyRoot 'steamfix.dat')) -RunningProcesses @()
-        Assert-Equal $true ($msgStopped -match '파일 탐색기' -and $msgStopped -match 'Win\+R' -and $msgStopped -match 'steamfix\.log') '미실행 복구 안내에 탐색기 직접 실행 및 Win+R 주의 포함'
-        Assert-Equal $true ($msgStopped -match '직접 삭제하지 마세요') '미실행 복구 안내에도 삭제 금지 포함'
-    }
-    finally { Remove-Item -LiteralPath $applyRoot -Recurse -Force }
-
-    $checkRoot = Join-Path $testTempRoot ('d2sfh-regression-' + [guid]::NewGuid().ToString('N'))
-    $previousState = $script:StateDir
-    try {
-        $script:StateDir = [IO.Directory]::CreateDirectory((Join-Path $checkRoot 'state[1]')).FullName
-        $oldDir = [IO.Directory]::CreateDirectory((Join-Path $checkRoot 'old[1]')).FullName
-        $newDir = [IO.Directory]::CreateDirectory((Join-Path $checkRoot 'new[2]')).FullName
-        $oldPart = New-LaunchString $oldDir
-        $newPart = New-LaunchString $newDir
-        foreach ($contents in @('"1085660" { "LaunchOptions" "a" "launchoptions" "b" }',
-                '"1085660" {} "1085660" {}')) {
-            $dup = '"UserLocalConfigStore" { "Software" { "Valve" { "Steam" { "apps" { ' + $contents + ' } } } } }'
-            Assert-Rejected { Get-LaunchOptions -Text $dup } '중복 키가 있는 계정 읽기와 수동 복사 거부'
-            Assert-Rejected { Set-LaunchOptionsText $dup 'new' } '중복 키가 있는 계정 편집 거부'
-        }
-        $lockedBackup = Join-Path $script:StateDir 'localconfig-locked.vdf.bak'
-        $spareBackup = Join-Path $script:StateDir 'localconfig-spare.vdf.bak'
-        [IO.File]::WriteAllText($spareBackup, 'fixture')
-        $lock = [IO.File]::Open($lockedBackup, 'CreateNew', 'Write', 'None')
-        try {
-            Assert-Equal 1 (Remove-OldBackup $script:StateDir 0) '잠긴 백업은 삭제 집계에서 제외'
-            Assert-Equal $true ([IO.File]::Exists($lockedBackup)) '잠긴 백업 보존'
-        } finally { $lock.Dispose() }
-        $dll = Join-Path $checkRoot 'GameOverlayRenderer.dll'
-        Assert-Equal '없음' (Get-OverlayDllAclStatus (Join-Path $oldDir 'missing.dll')) '대괄호 폴더의 누락 DLL은 없음'
-        Assert-Equal '없음' (Get-OverlayDllAclStatus $oldDir) '디렉터리는 DLL 파일에서 제외'
-        [IO.File]::WriteAllText($dll, 'fixture')
-        $originalAcl = Get-Acl -LiteralPath $dll
-        $acl = Get-Acl -LiteralPath $dll
-        $identity = [Security.Principal.WindowsIdentity]::GetCurrent().User
-        $deny = [Security.AccessControl.FileSystemAccessRule]::new($identity,'ExecuteFile','Deny')
-        $acl.AddAccessRule($deny)
-        try {
-            Set-Acl -LiteralPath $dll -AclObject $acl -ErrorAction Stop
-            Assert-Equal '있음 — Deny 규칙 감지' (Get-OverlayDllAclStatus $dll) '임시 DLL의 Deny ACL 감지'
-        } finally { Set-Acl -LiteralPath $dll -AclObject $originalAcl -ErrorAction Stop }
-        Assert-Equal '있음 — Deny 규칙 없음' (Get-OverlayDllAclStatus $dll) 'Deny ACL 제거 확인'
-        [IO.File]::SetAttributes($dll, [IO.FileAttributes]::Hidden)
-        Assert-Equal '있음 — Deny 규칙 없음' (Get-OverlayDllAclStatus $dll) '숨김 DLL도 ACL 조회'
-        $custom = '"C:\Tools\capture.exe" %command% -novid'
-        Assert-Rejected { Merge-LaunchOptions $custom $newPart } '외부 명령 호출은 병합 거부'
-        Assert-Equal $custom (Remove-SteamFixFromOptions $custom) '외부 명령 호출은 되돌려도 보존'
-        foreach ($flags in @('--profile "C:\Tools\mysteamfix.exe"', '-label "steamfix.exe" -fps 60', '  -novid   ')) {
-            Assert-Equal $flags (Remove-SteamFixFromOptions $flags) '실행 파일과 닮은 인수 및 공백 보존'
-            $merged = Merge-LaunchOptions $flags $newPart
-            Assert-Equal $flags (Remove-SteamFixFromOptions $merged) '병합한 뒤 인수 원문 복원'
-            Assert-Equal $merged (Merge-LaunchOptions $merged $newPart) '반복 적용 시 인수 중복 없음'
-        }
-        foreach ($name in 'steamfix.dat','steamfix.dat.tmp','steamfix.dat.old') {
-            $marker = Join-Path $oldDir $name
-            [IO.File]::WriteAllText($marker, '복구')
-            Assert-Rejected { Merge-LaunchOptions $oldPart $newPart } '이전 폴더 복구 파일이 있으면 경로 변경 거부'
-            [IO.File]::Delete($marker)
-        }
-        Assert-Equal $newPart (Merge-LaunchOptions $oldPart $newPart) '복구 파일이 없으면 경로 변경'
-        foreach ($invalid in @($sample.TrimEnd().TrimEnd('}'), ($sample + ' }'), ($sample + ' "key"'), ($sample + ' "key" "unfinished'), ($sample + ' "key" { "x" }'))) {
-            Assert-Rejected { Set-LaunchOptionsText $invalid $newPart } '다른 블록까지 손상된 VDF 쓰기 거부'
-        }
-        $config = Join-Path $oldDir 'localconfig.vdf'
-        foreach ($encoding in @([Text.UTF8Encoding]::new($false,$true), [Text.UTF8Encoding]::new($true,$true),
-                                [Text.UnicodeEncoding]::new($false,$true,$true), [Text.UnicodeEncoding]::new($true,$true,$true))) {
-            [IO.File]::WriteAllText($config, $sample, $encoding)
-            $original = (Get-FileHash -LiteralPath $config).Hash
-            $change = Set-LaunchOptionsText $sample $oldPart
-            $saved = Save-LocalConfig $config $change '42' $sample
-            $expectedFile = Join-Path $checkRoot 'expected.vdf'
-            [IO.File]::WriteAllText($expectedFile, $change, $encoding)
-            Assert-Equal $original (Get-FileHash -LiteralPath $saved.Path).Hash '백업 전체 바이트 보존'
-            Assert-Equal (Get-FileHash -LiteralPath $expectedFile).Hash (Get-FileHash -LiteralPath $config).Hash '원본 인코딩과 BOM 보존'
-            Assert-Equal $oldPart (Get-LaunchOptions -LocalConfigPath $config) '설정 인코딩 왕복'
-        }
-        foreach ($badBytes in @([byte[]](0xC3,0x28), [byte[]](0xFF,0xFE,0x00,0xD8), [byte[]](65,0,66,0))) {
-            [IO.File]::WriteAllBytes($config, $badBytes)
-            $original = (Get-FileHash -LiteralPath $config).Hash
-            Assert-Rejected { Read-LocalConfig $config } '깨진 문자 또는 NUL 포함 파일 읽기 거부'
-            Assert-Rejected { Save-LocalConfig $config 'changed' '42' 'original' } '잘못된 인코딩으로 저장 거부'
-            Assert-Equal $original (Get-FileHash -LiteralPath $config).Hash '거부 시 원본 바이트 보존'
-        }
-        # 실제 WPF 클릭 처리기와 임시 VDF로 경로 변경, 재적용, 되돌리기를 연속 검사한다.
-        & {
-            $testAccount = [pscustomobject]@{ AccountId = '42'; Label = '테스트'; LocalConfig = $config; LastWrite = Get-Date }
-            function Get-SteamPath { return $checkRoot }
-            function Get-Settings { return [pscustomobject]@{ GameDir = $newDir } }
-            function Get-SteamAccounts { return $testAccount }
-            function Test-SteamRunning { return $false }
-            function Stop-SteamClient { throw '검사 중 Steam 종료 금지' }
-            function Show-Note { param($Text,$Title,$Icon) }
-            function Show-Failure { param($Text,$Detail); throw "$Text $Detail" }
-            function Confirm-Action { return $true }
-            function Show-WpfDialog {
-                param($Window)
-                $gameFile = Join-Path $newDir 'destiny2.exe'
-                [IO.File]::WriteAllText($gameFile, 'fixture')
-                [IO.File]::WriteAllText((Join-Path $oldDir 'steamfix.exe'), 'MZ')
-                $priorValue = "$oldPart -novid"
-                [IO.File]::WriteAllText($config, (Set-LaunchOptionsText $sample $priorValue))
-                try {
-                    & $detect
-                    Assert-Equal $true ($lblExe.Text -like '*없습니다*') '파일 준비 전 2단계 누락 안내'
-                    Assert-Equal 'ID 42  ·  테스트' $cmbAccount.SelectedItem.Tag '닫힌 계정 목록에 ID와 이름 표시'
-                    Assert-Equal "$newPart -novid" $txtLaunch.Text '경로 변경 미리보기에 기존 게임 인수 보존'
-                    Assert-Equal 'Wrap' $txtLaunch.TextWrapping '긴 실행 옵션 미리보기 줄바꿈'
-                    [IO.File]::WriteAllText((Join-Path $newDir 'steamfix.exe'), 'MZ')
-                    & $refreshCurrent
-                    Assert-Equal $true ($lblExe.Text -like '*확인됨*') '파일 추가 후 2단계 설명도 갱신'
-                    Assert-Equal $true ($lblStatus.Text -like '*실행 경로가 다릅니다*') '이전 폴더에 실행 파일이 남아 있어도 경로 변경 안내'
-                    Assert-Equal $false $Window.FindName('Step3').Text.StartsWith('✓') '이전 경로는 3단계 완료 표시 제외'
-                    [IO.File]::Delete($gameFile)
-                    $btnApply.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-                    Assert-Equal $priorValue (Get-LaunchOptions $config) '적용 직전 게임 파일이 사라지면 원본 유지'
-                    Assert-Equal '' $txtLaunch.Text '게임이 없는 폴더의 실행 경로를 제안하지 않음'
-                    Assert-Equal 'Visible' $lblWarn.Visibility '게임 파일이 사라지면 1단계 경고 표시'
-                    [IO.File]::WriteAllText($gameFile, 'fixture')
-                    $btnApply.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-                    Assert-Equal "$newPart -novid" (Get-LaunchOptions $config) '새 경로 적용 후 기존 인수 보존'
-                    Assert-Equal 'Collapsed' $lblWarn.Visibility '게임 파일 복원 후 1단계 경고 해제'
-                    Assert-Equal '적용됨 — D2SteamFix 실행 옵션 활성' $lblStatus.Text '적용 완료 상태 표시'
-                    Assert-Equal $true $btnRemove.IsEnabled '적용한 설정은 되돌리기 허용'
-                    Assert-Equal 'Visible' $Window.FindName('ApplyDetails').Visibility '적용 완료 후에도 3단계 되돌리기 바로 표시'
-                    $before = @(Get-ChildItem -LiteralPath $script:StateDir -Filter '*.bak').Count
-                    $btnApply.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-                    Assert-Equal $before @(Get-ChildItem -LiteralPath $script:StateDir -Filter '*.bak').Count '같은 경로 재적용 시 백업 추가 없음'
-                    [IO.File]::Delete($gameFile)
-                    $btnRemove.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-                    Assert-Equal '-novid' (Get-LaunchOptions $config) '게임을 옮긴 후에도 되돌리기 허용'
-                    Assert-Equal $false $btnRemove.IsEnabled '제거할 내용이 없으면 되돌리기 비활성화'
-                    [IO.File]::WriteAllText($gameFile, 'fixture')
-                    [IO.File]::WriteAllText($config, (Set-LaunchOptionsText $sample "$newPart %command%"))
-                    & $refreshCurrent
-                    Assert-Equal $true ($lblStatus.Text -like '실행 옵션 충돌*') '중복 %command%를 적용 완료로 표시하지 않음'
-                    Assert-Equal $false ($btnApply.IsEnabled -or $btnCopy.IsEnabled) '별도 실행 호출과 충돌하면 설정과 복사를 비활성화'
-                    Assert-Equal '' $txtLaunch.Text '충돌 시 잘못된 병합 값은 표시하지 않음'
-                } finally { $Window.Close() }
-            }
-            $priorSteam, $priorGame, $priorAccount = $script:SteamPath, $script:GameDir, $script:SelectedAccountId
-            $priorAccounts = $script:Accounts
-            try { Show-MainWindow }
-            finally {
-                $script:SteamPath, $script:GameDir, $script:SelectedAccountId = $priorSteam, $priorGame, $priorAccount
-                $script:Accounts = $priorAccounts
-            }
-        }
-        [IO.File]::WriteAllText((Join-Path $oldDir 'steamfix.exe'), 'bad')
-        [IO.File]::WriteAllText((Join-Path $newDir 'steamfix.log'), 'NEW-LOG')
-        $state = Get-ConfiguredSteamFix $oldPart
-        Assert-Equal $false $state.ValidHeader '계정이 가리키는 실행 파일의 헤더 확인'
-        Assert-Equal $false $state.HasLog '별도 게임 폴더의 로그로 상태를 판단하지 않음'
-        [IO.File]::WriteAllText((Join-Path $oldDir 'steamfix.log'), "OLD-LOG`r`nfinal exit status: 13")
-        $tmpMarker = Join-Path $newDir 'steamfix.dat.tmp'
-        $oldMarker = Join-Path $oldDir 'steamfix.dat.old'
-        foreach ($marker in @($tmpMarker,$oldMarker)) { [IO.File]::WriteAllText($marker,'fixture') }
-        $targetExe = Join-Path $newDir 'steamfix.exe'
-        Assert-Equal '설정 적용' (Get-ApplyRecoveryAction '' $targetExe) '최초 적용의 복구 안내 작업명'
-        Assert-Equal '설정 적용' (Get-ApplyRecoveryAction $newPart $targetExe.ToUpperInvariant()) '기존 경로에 적용할 때의 복구 안내 작업명'
-        Assert-Equal '경로 변경' (Get-ApplyRecoveryAction $oldPart $targetExe) '이전 경로에서 변경할 때의 복구 안내 작업명'
-        foreach ($action in @('설정 제거','경로 변경','설정 적용','수동 복사')) {
-            $msg = Get-RecoveryBlockMessage -RecoveryFiles @($oldMarker) -RunningProcesses @() -Action $action
-            Assert-Equal $true ($msg.Contains($action) -and $msg.Contains($oldMarker)) "작업별 복구 안내: $action"
-        }
-        [IO.File]::WriteAllText($config, (Set-LaunchOptionsText $sample $oldPart))
-        $account = [pscustomobject]@{ AccountId = '42'; Label = '테스트'; LocalConfig = $config }
-        $fileDir = $null
-        $report = Get-DiagnosticReport -GameDir $newDir -Accounts @($account) -SelectedAccountId '42' -FileCheckDir ([ref]$fileDir)
-        Assert-Equal $oldDir $fileDir '정상 계정은 설정된 폴더를 진단창 파일 확인에 사용'
-        Assert-Equal $true ($report.Contains($tmpMarker) -and $report.Contains($oldMarker)) '진단에 탐지 및 계정 경로의 복구 파일 모두 표시'
-        Assert-Equal $true ($report.Contains('[실행 중 프로세스]') -and $report.Contains('destiny2launcher:')) '진단에 관련 프로세스 상태 표시'
-        Assert-Equal $true ($report.Contains((Get-ExitCodeNote 13)) -and $report.Contains((Get-ExitCodeHint 13))) '로그의 종료 코드 해설과 대응 방법 표시'
-        Assert-Equal $true $report.Contains('OLD-LOG') '계정이 사용하는 로그 내용 표시'
-        Assert-Equal $false $report.Contains('NEW-LOG') '다른 폴더 로그 내용을 계정 로그로 표시하지 않음'
-        Assert-Equal $true $report.Contains('MZ 헤더를 확인할 수 없습니다') '진단에 실제 설정 경로의 헤더 결과 포함'
-        foreach ($bytes in @([byte[]](0xC3,0x28), [byte[]](65,0,66,0))) {
-            [IO.File]::WriteAllBytes($config, $bytes)
-            $report = Get-DiagnosticReport -GameDir $newDir -Accounts @($account) -SelectedAccountId '42' -FileCheckDir ([ref]$fileDir)
-            Assert-Equal $true $report.Contains('읽기 실패') 'VDF 디코딩 실패를 진단 보고서에 표시'
-            Assert-Equal $newDir $fileDir 'VDF 디코딩 실패 시 탐지한 게임 폴더 사용'
-        }
-    } finally {
-        $script:StateDir = $previousState
-        Remove-Item -LiteralPath $checkRoot -Recurse -Force
-    }
-
-    Write-Host "`n== 실제 설치 환경 (읽기 전용) ==" -ForegroundColor Cyan
-    $steam = if ($env:D2STEAMFIX_SELFTEST_FIXTURES_ONLY -ne '1') { Get-SteamPath }
-    if ($steam) {
-        Write-Host ("  Steam 경로     : {0}" -f $steam)
-        $game = Get-Destiny2Path -SteamPath $steam
-        if ($game) { Write-Host ("  Destiny 2 경로 : {0}" -f $game) }
-        else { Write-Host "  Destiny 2 미설치 (도우미는 수동 지정으로 대응)" -ForegroundColor Yellow }
-        $accounts = @(Get-SteamAccounts -SteamPath $steam)
-        foreach ($acc in $accounts) {
-            $current = Get-LaunchOptions -LocalConfigPath $acc.LocalConfig
-            Write-Host ("  계정 {0,-12} {1,-20} 현재 실행 옵션: <{2}>" -f $acc.AccountId, $acc.Label, $current)
-        }
-
-        if ($accounts.Count -gt 0) {
-            Write-Host "`n== 실제 localconfig.vdf 사본으로 쓰기 검증 ==" -ForegroundColor Cyan
-            # 원본은 절대 건드리지 않는다. 임시 사본에만 기록해 본다.
-            $source = $accounts[0].LocalConfig
-            $orig   = [System.IO.File]::ReadAllText($source)
-            $probe  = '"D:\게임 폴더\Destiny 2\steamfix.exe" %command%'
-            $mod    = Set-LaunchOptionsText -Text $orig -NewValue $probe
-
-            $appsPath = @('UserLocalConfigStore', 'Software', 'Valve', 'Steam', 'apps')
-            $apps = Find-VdfBlock $orig $appsPath
-            $app = Find-VdfBlock $orig @($script:AppId) $apps.ContentStart $apps.ContentEnd
-            $entry = if ($app) { Get-LaunchEntry $orig $app }
-            if ($entry) {
-                $updatedApp = Find-VdfBlock $mod ($appsPath + $script:AppId)
-                $updatedEntry = Get-LaunchEntry $mod $updatedApp
-                $prefixUnchanged = [string]::Equals($orig.Substring(0, $entry.ValueStart), $mod.Substring(0, $updatedEntry.ValueStart), 'Ordinal')
-                $suffixUnchanged = [string]::Equals($orig.Substring($entry.ValueEnd), $mod.Substring($updatedEntry.ValueEnd), 'Ordinal')
-                Assert-Equal $true ($prefixUnchanged -and $suffixUnchanged) '옵션 값 앞뒤의 원문 전체 보존'
-            }
-            else {
-                $offset = if ($app) { $app.ContentStart } else { $apps.ContentStart }
-                $insertLength = $mod.Length - $orig.Length
-                $intact = $insertLength -gt 0 -and [string]::Equals($orig, $mod.Remove($offset, $insertLength), 'Ordinal')
-                Assert-Equal $true $intact '앱 또는 옵션 삽입 구간 밖의 원문 전체 보존'
-            }
-
-            $tmpReal = Join-Path $testTempRoot ('d2sfh-real-{0}.vdf' -f ([guid]::NewGuid().ToString('N')))
-            [System.IO.File]::WriteAllText($tmpReal, $mod, (New-Object System.Text.UTF8Encoding($false)))
-            Assert-Equal $probe (Get-LaunchOptions -LocalConfigPath $tmpReal) '한글 경로 포함 값 왕복'
-
-            # 되돌리기까지 하면 원문과 완전히 같아져야 한다
-            $back = Set-LaunchOptionsText -Text $mod -NewValue (Remove-SteamFixFromOptions -Existing $probe)
-            [System.IO.File]::WriteAllText($tmpReal, $back, (New-Object System.Text.UTF8Encoding($false)))
-            $backOptions = Get-LaunchOptions -LocalConfigPath $tmpReal
-            Assert-Equal '' $backOptions '되돌리면 실행 옵션이 비워짐'
-            Remove-Item $tmpReal -Force -ErrorAction SilentlyContinue
-
-            # Steam 이 켜져 있으면 검사 도중에도 이 파일을 다시 쓴다. 내용만 견주면
-            # Steam 이 쓴 것까지 우리 잘못으로 잡히므로(실제로 그렇게 실패한 적이 있다),
-            # 파일이 바뀐 경우에는 '우리 검사용 값이 들어가지 않았는지'로 확인한다.
-            $sourceNow = [System.IO.File]::ReadAllText($source)
-            if ([string]::Equals($sourceNow, $orig, 'Ordinal')) {
-                Assert-Equal $orig $sourceNow '원본 파일은 그대로 유지'
-            }
-            else {
-                Write-Host '  (검사 중 Steam 이 localconfig.vdf 를 다시 썼습니다. 내용 비교 대신 값 확인으로 넘어갑니다)' -ForegroundColor Yellow
-                $sourceOptions = try { Get-LaunchOptions -Text $sourceNow } catch { $null }
-                Assert-Equal $true ($null -ne $sourceOptions) '변경된 원본 VDF 실행 옵션 판독'
-                if ($null -ne $sourceOptions) {
-                    Assert-Equal $false ([string]::Equals($sourceOptions, $probe, 'Ordinal')) '원본에 검사용 값이 들어가지 않음'
-                }
-            }
-        }
-    }
-    else {
-        Write-Host "  실제 설치 환경 검사 생략" -ForegroundColor Yellow
-    }
-
-    Write-Host ("`n결과: 성공 {0} / 실패 {1}`n" -f $script:tPass, $script:tFail) -ForegroundColor Cyan
-    if ($script:tFail -gt 0) { exit 1 }
-}
-
-# ---------------------------------------------------------------------------
 # GUI
 # ---------------------------------------------------------------------------
 
@@ -2410,6 +1201,7 @@ function Invoke-SelfTest {
 # 거슬리므로 창을 만들자마자 숨긴다. 배치 쪽에서 -WindowStyle Hidden 도 주지만
 # 환경에 따라 먹지 않는 경우가 있어 여기서 한 번 더 확실히 처리한다.
 function Hide-ConsoleWindow {
+    if ($script:Packaged) { return }
     try {
         if (-not ('Native.ConsoleWindow' -as [type])) {
             Add-Type -Namespace Native -Name ConsoleWindow -MemberDefinition @'
@@ -2444,6 +1236,7 @@ public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
         }
 
         $script:FoundWindow = [IntPtr]::Zero
+        $hosts = @('D2SteamFixHelper', 'powershell', 'pwsh', 'powershell_ise', [Diagnostics.Process]::GetCurrentProcess().ProcessName)
         $callback = [Native.WindowFinder+EnumWindowsProc] {
             param($handle, $lparam)
             if ([Native.WindowFinder]::IsWindowVisible($handle)) {
@@ -2455,7 +1248,7 @@ public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
                         [uint32]$ownerId = 0
                         [void][Native.WindowFinder]::GetWindowThreadProcessId($handle, [ref]$ownerId)
                         $ownerProcess = Get-Process -Id $ownerId -ErrorAction SilentlyContinue
-                        if ($ownerProcess.ProcessName -in @('powershell','pwsh','powershell_ise')) {
+                        if ($ownerProcess.ProcessName -in $hosts) {
                             $script:FoundWindow = $handle
                             return $false
                         }
@@ -2484,6 +1277,26 @@ function Initialize-Wpf {
 }
 
 function New-AppWindowIcon {
+    if ($script:WindowIcon) { return $script:WindowIcon }
+    $stream = $null
+    try {
+        if ($script:Packaged) {
+            $stream = [Reflection.Assembly]::GetEntryAssembly().GetManifestResourceStream('appIcon')
+        } elseif ($PSScriptRoot) {
+            $file = [IO.Path]::Combine($PSScriptRoot, '..\packaging\app.ico')
+            if ([IO.File]::Exists($file)) { $stream = [IO.File]::OpenRead($file) }
+        }
+        if ($stream) {
+            $decoder = [Windows.Media.Imaging.IconBitmapDecoder]::new($stream, 'PreservePixelFormat', 'OnLoad')
+            # 원본 프레임을 유지하면 WPF가 창과 작업 표시줄에 맞는 크기를 선택한다.
+            $script:WindowIcon = $decoder.Frames | Sort-Object PixelWidth -Descending | Select-Object -First 1
+            $script:WindowIcon.Freeze()
+            return $script:WindowIcon
+        }
+    } catch { $script:WindowIcon = $null }
+    finally { if ($stream) { $stream.Dispose() } }
+
+    # 아이콘 파일을 함께 복사하지 않은 소스 실행도 지원한다.
     $group = [Windows.Media.DrawingGroup]::new()
     $context = $group.Open()
     try {
@@ -2500,6 +1313,7 @@ function New-AppWindowIcon {
     finally { $context.Close() }
     $image = [Windows.Media.DrawingImage]::new($group)
     $image.Freeze()
+    $script:WindowIcon = $image
     return $image
 }
 
@@ -2870,8 +1684,11 @@ function Show-MainWindow {
     $ui.UpdateCheckRunning = $false
     $form.Add_Closed({ $ui.WindowClosed = $true })
     $btnHelp.Add_Click({
-        try { $body = [IO.File]::ReadAllText($script:UsageFile) }
-        catch { $body = "사용법 파일을 열 수 없습니다. 파일 위치: $script:UsageFile" }
+        $body = $script:EmbeddedGuide
+        if (-not $script:Packaged) {
+            try { $body = [IO.File]::ReadAllText($script:UsageFile) }
+            catch { $body = "사용법 파일을 열 수 없습니다. 파일 위치: $script:UsageFile" }
+        }
         Show-TextDialog -Owner $form -Title '사용법 보기' -Body $body
     })
     $updateTimer = [Windows.Threading.DispatcherTimer]::new()
@@ -3721,7 +2538,14 @@ function Show-MainWindow {
 
 # ---------------------------------------------------------------------------
 
-if ($SelfTest) { Invoke-SelfTest; return }   # 자체 검사는 콘솔 출력이 필요하므로 숨기지 않는다
+if ($SelfTest) {
+    # EXE에서는 실행기가 내장 검사 함수를 같은 런스페이스에 미리 등록한다.
+    if (-not $script:Packaged) { . (Join-Path $PSScriptRoot 'SelfTest.ps1') }
+    $script:HelperExitCode = 1
+    Invoke-SelfTest
+    $script:HelperExitCode = 0
+    return
+}
 
 # 중복 실행 방지. 이름 있는 뮤텍스를 먼저 잡아 보고, 이미 잡혀 있으면 두 번째 인스턴스다.
 $createdNew = $false
@@ -3772,6 +2596,7 @@ catch {
         Add-Type -AssemblyName System.Windows.Forms
         [void][Windows.Forms.MessageBox]::Show(("도우미를 시작하지 못했습니다." + [Environment]::NewLine + $detail), '오류', 'OK', 'Error')
     }
+    $script:HelperExitCode = 1
     exit 1
 }
 finally {

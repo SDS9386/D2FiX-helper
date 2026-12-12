@@ -88,6 +88,14 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          # Older tags use their original Verify.ps1 without the shared version script.
+          if (Test-Path -LiteralPath .\packaging\Version.ps1 -PathType Leaf) {
+            . .\packaging\Version.ps1
+            $sourceVersion = Resolve-NormalizedVersion
+            if ($sourceVersion -cne $env:RELEASE_VERSION) {
+              throw "Release tag $env:RELEASE_TAG does not match source version $sourceVersion."
+            }
+          }
           $outDir = Join-Path $env:RUNNER_TEMP 'd2steamfix-release-build'
           if (Test-Path -LiteralPath $outDir) {
             Remove-Item -LiteralPath $outDir -Recurse -Force

@@ -1,0 +1,22 @@
+root = true
+
+[{.editorconfig,.gitattributes,.gitignore,LICENSE,*.md,*.yml,*.yaml}]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+
+[*.{ps1,cs}]
+charset = utf-8-bom
+end_of_line = lf
+insert_final_newline = true
+
+[*.txt]
+charset = utf-8-bom
+end_of_line = crlf
+insert_final_newline = true
+
+# BAT 파일에는 ASCII 문자만 사용합니다. packaging/Verify.ps1에서 검사합니다.
+[*.bat]
+charset = utf-8
+end_of_line = crlf
+insert_final_newline = true

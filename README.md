@@ -12,6 +12,8 @@ Windows에서 Destiny 2에 D2SteamFix를 적용할 때 사용하는 한국어 �
 2. 받은 파일의 SHA-256을 [릴리스 설명](https://github.com/SDS9386/D2FiX-helper/releases/latest)의 값과 비교한 뒤 파일을 더블클릭합니다. EXE는 코드 서명이 없어 SmartScreen이 ‘Windows의 PC 보호’를 표시할 수 있습니다. 이 경우 **추가 정보 → 실행**을 선택합니다.
 3. 사용법은 창 상단의 `[사용법]` 버튼이나 `D2SteamFixHelper.exe -Guide`로 엽니다.
 
+**작업 표시줄 로고** — v2.0.5부터 실행 창과 작업 표시줄에 도우미 로고를 사용합니다. 예전에 고정한 PowerShell 아이콘이 남아 있다면 기존 고정을 해제하고 새 `D2SteamFixHelper.exe`를 실행해 다시 고정하세요. 소스 실행용 BAT는 계속 PowerShell에서 열립니다.
+
 ## 도우미 창에서 하는 일
 
 ![D2SteamFix 한국어 설치 도우미 화면](assets/preview.png)
@@ -83,8 +85,8 @@ Windows에서 Destiny 2에 D2SteamFix를 적용할 때 사용하는 한국어 �
 | --- | --- |
 | [.gitignore](.gitignore) | 로컬 빌드 산출물과 임시 파일 제외 규칙 |
 | [assets/](assets) | 도우미 화면 미리보기 |
-| [src/](src) | PowerShell 도우미, 소스 직접 실행용 BAT, 사용법 |
-| [packaging/](packaging) | EXE 실행기 소스와 EXE 빌드·검증 스크립트 |
+| [src/](src) | PowerShell 도우미, 자체 검사, 소스 실행용 BAT, 사용법 |
+| [packaging/](packaging) | EXE 실행기와 버전 관리, 빌드·검증 스크립트 |
 | [packaging/app.ico](packaging/app.ico) | EXE와 창에 내장되는 멀티 해상도 기하학 엠블럼 아이콘(16·32·48·256px) |
 | [.github/workflows/](.github/workflows) | Windows 자동 검증(CI) 및 릴리스 워크플로 |
 | [개발 메모](src/개발.md) | 빌드 방법, 자체 검사, VDF 파서 설명 |
