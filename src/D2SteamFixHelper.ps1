@@ -16,7 +16,7 @@
 [CmdletBinding()]
 param(
     [switch]$SelfTest,
-    [version]$HelperVersion = '2.0.5',
+    [version]$HelperVersion = '2.0.6',
     [string]$EmbeddedGuide
 )
 
@@ -166,6 +166,7 @@ function Read-VdfToken {
                     $esc = $Text[$Cur.i]
                     switch -CaseSensitive ($esc) {
                         'n' { [void]$sb.Append("`n") }
+                        'r' { [void]$sb.Append("`r") }
                         't' { [void]$sb.Append("`t") }
                         default { [void]$sb.Append($esc) }
                     }
@@ -269,7 +270,7 @@ function Find-VdfBlock {
 
 function ConvertTo-VdfString {
     param([string]$Value)
-    $escaped = $Value.Replace('\', '\\').Replace('"', '\"').Replace("`t", '\t').Replace("`n", '\n')
+    $escaped = $Value.Replace('\', '\\').Replace('"', '\"').Replace("`t", '\t').Replace("`r", '\r').Replace("`n", '\n')
     return '"' + $escaped + '"'
 }
 
@@ -356,11 +357,16 @@ function Get-SteamLibraries {
             $root = Find-VdfBlock -Text $text -Path @('libraryfolders')
             if ($root) {
                 foreach ($entry in (Get-VdfEntries -Text $text -Start $root.ContentStart -End $root.ContentEnd)) {
+                    # 일부 libraryfolders.vdf는 번호에 경로를 직접 저장한다.
+                    if ($entry.Kind -eq 'value' -and $entry.Key -match '^[0-9]+$' -and
+                        $entry.Value -match '^(?:[A-Z]:[\\/]|[\\/]{2})' -and [IO.Directory]::Exists($entry.Value)) {
+                        & $addLib $entry.Value
+                    }
                     if ($entry.Kind -ne 'block') { continue }
                     foreach ($child in (Get-VdfEntries -Text $text -Start $entry.ContentStart -End $entry.ContentEnd)) {
                         if ($child.Kind -eq 'value' -and [string]::Equals($child.Key, 'path', 'OrdinalIgnoreCase')) {
                             # 분리된 드라이브나 잘못된 항목 하나 때문에 뒤의 라이브러리까지 놓치지 않는다.
-                            if ([IO.Directory]::Exists($child.Value)) { & $addLib $child.Value }
+                            if ($child.Value -match '^(?:[A-Z]:[\\/]|[\\/]{2})' -and [IO.Directory]::Exists($child.Value)) { & $addLib $child.Value }
                         }
                     }
                 }
@@ -390,6 +396,7 @@ function Get-Destiny2Path {
         if (Test-Path -LiteralPath $acf -PathType Leaf) {
             try {
                 $text  = [System.IO.File]::ReadAllText($acf)
+                Assert-VdfDocument $text
                 $state = Find-VdfBlock -Text $text -Path @('AppState')
                 if ($state) {
                     foreach ($e in (Get-VdfEntries -Text $text -Start $state.ContentStart -End $state.ContentEnd)) {
@@ -407,7 +414,11 @@ function Get-Destiny2Path {
             if (-not [string]::IsNullOrWhiteSpace($installDir) -and -not [IO.Path]::IsPathRooted($installDir)) {
                 $commonTrim = $common.TrimEnd('\', '/')
                 $candidate = [IO.Path]::GetFullPath([IO.Path]::Combine($commonTrim, $installDir)).TrimEnd('\', '/')
-                if ($candidate.StartsWith($commonTrim + '\', 'OrdinalIgnoreCase')) { $candidates += $candidate }
+                if ($candidate.StartsWith($commonTrim + '\', 'OrdinalIgnoreCase')) {
+                    # 이전 라이브러리에 실행 파일이 남아도 현재 매니페스트와 일치하는 설치가 우선이다.
+                    if (Test-GameFilesPresent $candidate) { return (Get-CanonicalPath $candidate) }
+                    $candidates += $candidate
+                }
             }
         } catch { }
         if ($candidates -notcontains $defaultDir) { $candidates += $defaultDir }
@@ -466,7 +477,9 @@ function Get-SteamAccounts {
         $users = $null
         try {
             $text = [IO.File]::ReadAllText($loginUsers)
+            Assert-VdfDocument $text
             $users = Find-VdfBlock -Text $text -Path @('users')
+            if (-not $users) { throw '로그인 계정 목록을 읽지 못했습니다.' }
         } catch {
             if ($LoginReadFailed) { $LoginReadFailed.Value = $true }
         }
@@ -514,8 +527,9 @@ function Get-SteamAccounts {
         if ($dir.Name -eq '0' -or $dir.Name -notmatch '^[0-9]+$') { continue }
         $localConfig = Join-Path $dir.FullName 'config\localconfig.vdf'
         try {
-            $configFile = Get-Item -LiteralPath $localConfig -Force -ErrorAction Stop
-            if ($configFile.PSIsContainer) { continue }
+            # PowerShell 5.1에서 대괄호가 있는 경로는 파일이 없어도 Get-Item이 예외 없이 끝날 수 있다.
+            $configFile = [IO.FileInfo]::new($localConfig)
+            if (-not $configFile.Exists) { continue }
             $lastWrite = $configFile.LastWriteTime
         } catch { continue }
 
@@ -552,6 +566,7 @@ function Get-SteamAccounts {
 
 function New-LaunchString {
     param([string]$GameDir)
+    if ($GameDir -match '%command%') { throw '게임 경로에 Steam 실행 토큰 %command%가 포함되어 있습니다.' }
     '"' + [IO.Path]::Combine($GameDir, $script:ExeName) + '" %command%'
 }
 
@@ -607,7 +622,7 @@ function Assert-VdfDocument {
     for ($token = $script:VdfTokenPattern.Match($Text); $token.Success; $token = $token.NextMatch()) {
         $offset += $token.Length
         $first = $token.Value[0]
-        if ([char]::IsWhiteSpace($first) -or $token.Value.StartsWith('//')) { continue }
+        if ([char]::IsWhiteSpace($first) -or $token.Value.StartsWith('//', 'Ordinal')) { continue }
         if ($first -eq '{') {
             if ($wantKey) { throw 'VDF 블록 앞에 키가 없습니다.' }
             $depth++
@@ -730,13 +745,22 @@ function Remove-SteamFixFromOptions {
     return $wrapper.Arguments
 }
 
-# 백업은 그냥 두면 한없이 쌓인다. 한 개가 250KB 쯤 되므로 최근 것만 남긴다.
+# 직접 보관한 사본이나 예전 형식은 자동으로 정리하지 않는다.
+function Get-ManagedBackups {
+    param([string]$Dir)
+    Get-ChildItem -LiteralPath $Dir -Filter 'localconfig-*.vdf.bak' -File -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.Name -cmatch '^localconfig-[0-9]+-[0-9]{8}-[0-9]{6}-[0-9a-f]{32}\.vdf\.bak\z' -and
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+        }
+}
+
 function Remove-OldBackup {
     param([string]$Dir, [int]$Keep = 20, [string]$ProtectedPath)
 
     if (-not (Test-Path -LiteralPath $Dir)) { return 0 }
     # 시스템 시계가 과거로 조정됐어도 방금 만든 백업을 가장 먼저 보관한다.
-    $files = @(Get-ChildItem -LiteralPath $Dir -Filter 'localconfig-*.vdf.bak' -File -ErrorAction SilentlyContinue |
+    $files = @(Get-ManagedBackups -Dir $Dir |
                Sort-Object { [string]::Equals($_.FullName, $ProtectedPath, 'OrdinalIgnoreCase') }, LastWriteTimeUtc -Descending)
     $old = @($files | Select-Object -Skip $Keep)
     $removed = 0
@@ -803,6 +827,20 @@ function Save-LocalConfig {
         Remove-Item -LiteralPath $temp, $pending -Force -ErrorAction SilentlyContinue
     }
 
+    # 원자적 교체 직후에도 Steam이나 외부 편집기가 다시 쓸 수 있다. 재시도하면 그 변경이 사라진다.
+    try {
+        $current = Read-LocalConfig $Path
+        if (-not [string]::Equals($current.Text, $Text, 'Ordinal') -or
+            $current.Encoding.CodePage -ne $original.Encoding.CodePage -or
+            $current.Encoding.GetPreamble().Length -ne $original.Encoding.GetPreamble().Length) {
+            throw '다른 프로그램이 파일을 변경했습니다.'
+        }
+    } catch {
+        $errorMessage = "저장 직후 설정을 확인하지 못했습니다. $($_.Exception.Message)`n현재 파일을 다시 덮어쓰지 않았습니다. 변경 전 백업과 비교해 주세요.`n$backup"
+        $conflict = [IO.IOException]::new($errorMessage, $_.Exception)
+        $conflict.Data['RecoveryPath'] = $backup
+        throw $conflict
+    }
     $removed = Remove-OldBackup -Dir $script:StateDir -Keep $script:BackupKeep -ProtectedPath $backup
     return [pscustomobject]@{ Changed = $true; Path = $backup; Removed = $removed }
 }
@@ -838,7 +876,7 @@ function Get-OverlayDllAclStatus {
 
 function Get-LogTailSummary {
     param([string]$Path)
-    foreach ($line in (Get-Content -LiteralPath $Path -Encoding UTF8 -Tail 10 -ErrorAction Stop)) {
+    foreach ($line in (Get-Content -LiteralPath $Path -Encoding UTF8 -Tail 10 -Force -ErrorAction Stop)) {
         $line
         if ($line -match '\bfinal exit status:\s*(\d+)\b') {
             $code = 0
@@ -891,16 +929,16 @@ function Get-DiagnosticReport {
         & $add ('쓰기 권한     : {0}' -f $(if (Test-FolderWritable -Path $GameDir) { '있음' } else { '없음 (로그 생성 권한 확인 필요)' }))
 
         $exe = Join-Path $GameDir $script:ExeName
-        if (Test-Path -LiteralPath $exe) {
-            $fi = Get-Item -LiteralPath $exe
+        $fi = [IO.FileInfo]::new($exe)
+        if ($fi.Exists) {
             & $add ('steamfix.exe  : 있음 ({0:N0} bytes, {1}, 실행파일={2})' -f $fi.Length, $fi.LastWriteTime, (Test-IsExecutable -Path $exe))
             & $add ('  다운로드 출처 표시: {0}' -f $(if (Test-DownloadMarker -Path $exe) { '있음 (실행 차단 여부는 알 수 없음)' } else { '없음' }))
         }
         else { & $add 'steamfix.exe  : 없음  <-- 게임 폴더에 넣어야 함' }
 
         $log = Join-Path $GameDir 'steamfix.log'
-        if (Test-Path -LiteralPath $log) {
-            $lf = Get-Item -LiteralPath $log
+        $lf = [IO.FileInfo]::new($log)
+        if ($lf.Exists) {
             & $add ('steamfix.log  : 있음 ({0:N0} bytes, {1})' -f $lf.Length, $lf.LastWriteTime)
         }
         else { & $add 'steamfix.log  : 없음' }
@@ -949,7 +987,7 @@ function Get-DiagnosticReport {
     # 로그가 있으면 마지막 부분이 가장 중요한 단서다.
     if ($GameDir -and -not $accountLogFound) {
         $log = Join-Path $GameDir 'steamfix.log'
-        if (Test-Path -LiteralPath $log) {
+        if ([IO.File]::Exists($log)) {
             & $add '[탐지한 게임 폴더의 steamfix.log 마지막 10줄]'
             try {
                 foreach ($line in (Get-LogTailSummary $log)) { & $add $line }
@@ -974,7 +1012,7 @@ function Test-DownloadMarker {
 
     if (-not $Path) { return $false }
     try {
-        $zone = Get-Item -LiteralPath $Path -Stream 'Zone.Identifier' -ErrorAction Stop
+        $zone = Get-Item -LiteralPath $Path -Stream 'Zone.Identifier' -Force -ErrorAction Stop
         return ($null -ne $zone)
     }
     catch { return $false }
@@ -1037,12 +1075,16 @@ function Get-ExitCodeHint {
 # v1.1.0부터 직접 실행은 복구 모드다. 진단에서 실행하거나 강제 종료하지 않는다.
 function Test-SteamFixFile {
     param([string]$GameDir)
-    $result = [pscustomobject]@{ Checked = $false; Blocked = $null; Note = $null; File = $null }
+    $result = [pscustomobject]@{ Checked = $false; Blocked = $null; Note = $null; File = $null; IsDirectory = $false }
     if (-not $GameDir) { return $result }
     $result.Checked = $true
     $exe = [IO.Path]::Combine($GameDir, $script:ExeName)
     $result.File = [IO.FileInfo]::new($exe)
-    if (-not $result.File.Exists) {
+    if ([IO.Directory]::Exists($exe)) {
+        $result.IsDirectory = $true
+        $result.Blocked = 'steamfix.exe가 폴더입니다. 게임 폴더에 실행 파일을 직접 넣어 주세요.'
+    }
+    elseif (-not $result.File.Exists) {
         $result.Blocked = 'steamfix.exe 가 없습니다. 최신 공식 릴리스에서 받아 주세요.'
     }
     elseif (-not (Test-IsExecutable -Path $exe)) {
@@ -1833,8 +1875,11 @@ function Show-MainWindow {
         catch { Show-Failure -Text '탐색기를 열지 못했습니다.' -Detail $_.Exception.Message }
     }
     $checkRecovery = {
-        param([string]$Action, [string]$Options)
-        $files = @(Get-RecoveryFiles -GameDir $script:GameDir -Options $Options)
+        param([string]$Action, $Options)
+        # 클릭 직전에 읽은 옵션과 복구 파일을 화면과 작업 판단에 함께 사용한다.
+        $files = $null
+        & $refreshCurrent -Options $Options -DetectedFiles ([ref]$files)
+        if ($null -eq $files) { return $true }
         if (-not $files.Count) { return $false }
         $running = @(Get-RunningDestinyFixProcesses)
         $message = Get-RecoveryBlockMessage -RecoveryFiles $files -RunningProcesses $running -Action $Action
@@ -1877,14 +1922,30 @@ function Show-MainWindow {
     }
 
     $refreshCurrent = {
+        param($Options, [ref]$DetectedFiles)
+        if ($ui.WindowClosed) { return }
         $acc = & $getSelectedAccount
-        $current = $null
-        if ($acc) {
-            try { $current = Get-LaunchOptions -LocalConfigPath $acc.LocalConfig } catch { $current = $null }
+        $current = $Options
+        # 자동 작업은 Steam이 파일을 잠근 경우에만 종료 후 재시도할 수 있다.
+        $locked = $PSBoundParameters.ContainsKey('Options') -and $null -eq $current
+        if ($acc -and -not $PSBoundParameters.ContainsKey('Options')) {
+            try { $current = Get-LaunchOptions -LocalConfigPath $acc.LocalConfig }
+            catch { $locked = Test-SteamLockException $_.Exception }
         }
-        $files = @(Get-RecoveryFiles -GameDir $script:GameDir -Options $current)
+        $retryAfterSteamExit = $locked -and (Test-SteamRunning)
+        # 조회 실패를 파일 없음으로 처리하면 계정 전환 뒤 이전 미리보기로 작업할 수 있다.
+        $recoveryError = $null
+        try {
+            $files = @(Get-RecoveryFiles -GameDir $script:GameDir -Options $current)
+            if ($DetectedFiles) { $DetectedFiles.Value = $files }
+        } catch {
+            $files = @()
+            $recoveryError = $_.Exception.Message
+            & $writeLog "복구 파일 확인 실패: $recoveryError"
+        }
         $gamePresent = Test-GameFilesPresent $script:GameDir
-        $pathsReady = $script:SteamPath -and $gamePresent
+        $pathConflict = $gamePresent -and $script:GameDir -match '%command%'
+        $pathsReady = $script:SteamPath -and $gamePresent -and -not $pathConflict
         $exeCheck = Test-SteamFixFile $script:GameDir
         $exeReady = $exeCheck.Checked -and -not $exeCheck.Blocked
         # 계정 전환이나 적용 중 파일이 바뀌어도 설명과 체크 표시가 같은 검사 결과를 사용한다.
@@ -1901,12 +1962,14 @@ function Show-MainWindow {
             (Get-ApplyRecoveryAction $current ([IO.Path]::Combine($script:GameDir, $script:ExeName))) -eq '경로 변경'
         $arguments = if ($state) { $state.Arguments } else { $current }
         $otherCommand = $arguments -match '%command%'
-        $applied = $pathsReady -and $exeReady -and $state.ValidHeader -and -not $pathChanged -and -not $otherCommand
+        $recoveryBlocked = $files.Count -or $null -ne $recoveryError
+        $applied = $pathsReady -and $exeReady -and $state.ValidHeader -and -not $pathChanged -and -not $otherCommand -and -not $recoveryBlocked
         # 미리보기와 저장이 같은 인수를 사용한다. 실제 클릭 시에는 설정을 다시 읽는다.
-        $canMerge = $gamePresent -and -not $otherCommand -and -not $files.Count
-        $btnApply.IsEnabled = $canMerge -and $acc
+        $invalidExe = $exeCheck.IsDirectory -or ($exeCheck.Blocked -and $exeCheck.File.Exists)
+        $canMerge = $gamePresent -and -not $pathConflict -and -not $invalidExe -and -not $otherCommand -and -not $recoveryBlocked
+        $btnApply.IsEnabled = $canMerge -and $acc -and ($null -ne $current -or $retryAfterSteamExit)
         $btnCopy.IsEnabled = $canMerge -and ($null -ne $current -or -not $script:Accounts.Count)
-        $btnRemove.IsEnabled = $acc -and -not $files.Count -and ($state -or $null -eq $current)
+        $btnRemove.IsEnabled = $acc -and -not $recoveryBlocked -and ($state -or $retryAfterSteamExit)
         $btnOpenFolder.IsEnabled = [bool]$script:GameDir
         $cmbAccount.IsEnabled = $cmbAccount.Items.Count -gt 0
         $txtLaunch.Text = if ($btnCopy.IsEnabled) { Join-LaunchArguments (New-LaunchString $script:GameDir) $arguments } else { '' }
@@ -1916,7 +1979,7 @@ function Show-MainWindow {
         $done = @($pathsReady,$exeReady,$applied)
         $primary = @($btnPick,$btnDownload,$btnApply)
         $active = [array]::IndexOf($done,$false)
-        if ($files.Count -or ($gamePresent -and -not $script:SteamPath) -or
+        if ($recoveryBlocked -or ($gamePresent -and -not $script:SteamPath) -or
             ($active -eq 2 -and (-not $btnApply.IsEnabled -or $null -eq $current))) { $active = -1 }
         for ($i = 0; $i -lt 3; $i++) {
             $n = $i + 1
@@ -1946,6 +2009,12 @@ function Show-MainWindow {
         $ui.RecoveryFile = ''
         $Banner.Visibility = 'Visible'
         $Banner.BorderBrush = '#D9B15F'
+        if ($null -ne $recoveryError) {
+            $BannerText.Text = '게임 폴더와 실행 옵션에 지정된 폴더에 접근할 수 있는지 확인한 뒤 다시 검사하세요.'
+            & $addBannerAction '다시 검사' $btnRefresh
+            & $setStatus '복구 파일을 확인하지 못했습니다' $recoveryError $badColor $badBack
+            return
+        }
         if ($files.Count) {
             $ui.RecoveryFile = $files[0]
             $running = @(Get-RunningDestinyFixProcesses)
@@ -1963,6 +2032,10 @@ function Show-MainWindow {
             return
         }
         $Banner.Visibility = 'Collapsed'
+        if ($pathConflict) {
+            & $setStatus '1단계 필요 — 게임 경로 확인' '폴더 이름에 %command%가 들어 있습니다. 다른 게임 설치 경로를 지정하세요.' $offFore $offBack
+            return
+        }
         if (-not $pathsReady) {
             $hint = if (-not $script:SteamPath) { 'Steam 설치를 확인한 다음 다시 검사하세요.' } else { 'destiny2.exe가 있는 게임 폴더를 지정하세요.' }
             & $setStatus '1단계 필요 — 설치 경로 확인' $hint $offFore $offBack
@@ -1982,7 +2055,10 @@ function Show-MainWindow {
         }
 
         if ($null -eq $current) {
-            & $setStatus 'Steam 설정을 읽지 못했습니다' 'Steam을 완전히 종료한 뒤 다시 검사하세요.' $offFore $offBack
+            $hint = if ($retryAfterSteamExit) { 'Steam을 완전히 종료한 뒤 다시 검사하세요.' }
+                    elseif ($locked) { '설정 파일을 사용 중인 다른 프로그램을 닫은 뒤 다시 검사하세요.' }
+                    else { '선택한 계정의 localconfig.vdf를 확인한 뒤 다시 검사하세요.' }
+            & $setStatus 'Steam 설정을 읽지 못했습니다' $hint $offFore $offBack
             return
         }
 
@@ -2255,13 +2331,18 @@ function Show-MainWindow {
 
     $openBackupDir = {
         if (-not (& $openTarget $script:StateDir -Folder -Create)) { return }
-        $count = @(Get-ChildItem -LiteralPath $script:StateDir -Filter 'localconfig-*.vdf.bak' -File -ErrorAction SilentlyContinue).Count
-        & $writeLog ('백업 폴더: {0} (현재 {1}개)' -f $script:StateDir, $count)
+        $count = @(Get-ManagedBackups -Dir $script:StateDir).Count
+        & $writeLog ('백업 폴더: {0} (자동 백업 {1}개)' -f $script:StateDir, $count)
     }
 
     $btnBackupDir.Add_Click({ & $openBackupDir })
 
     $requireGame = {
+        if ($script:GameDir -match '%command%') {
+            & $refreshCurrent
+            Show-Note '게임 경로에 %command%가 들어 있어 실행 옵션을 만들 수 없습니다. 다른 설치 경로를 지정하세요.' -Icon 'Warning'
+            return $false
+        }
         if (Test-GameFilesPresent $script:GameDir) { return $true }
         & $refreshCurrent
         Show-Note 'destiny2.exe를 찾을 수 없습니다. [다시 검사]를 누르거나 게임 폴더를 직접 지정해 주세요.' -Icon 'Warning'
@@ -2282,7 +2363,7 @@ function Show-MainWindow {
                 $prefix = (New-LaunchString $script:GameDir) + ' '
                 $question = "계정 설정을 읽을 수 없어 앞에 넣을 부분만 복사합니다. Steam의 기존 실행 옵션을 확인하세요." +
                     [Environment]::NewLine + "빈 칸 또는 일반 게임 인수만 있으면 기존 내용을 유지하고 맨 앞에 붙여넣으세요. %command%나 기존 실행 파일 호출이 있으면 붙여넣지 마세요. 복사할까요?"
-                if (Confirm-Action -Text $question -Title '수동 복사') { [Windows.Clipboard]::SetText($prefix) }
+                if (Confirm-Action -Text $question -Title '수동 복사') { Set-DialogClipboardText $prefix }
                 return
             }
             $text = (Read-LocalConfig $acc.LocalConfig).Text
@@ -2290,8 +2371,9 @@ function Show-MainWindow {
             if ($null -eq $existing) { throw 'Steam 계정의 실행 옵션을 읽을 수 없습니다.' }
             if (& $checkRecovery '수동 복사' $existing) { return }
             $copy = Merge-LaunchOptions -Existing $existing -SteamFixPart (New-LaunchString $script:GameDir)
-            [Windows.Clipboard]::SetText($copy)
+            Set-DialogClipboardText $copy
         } catch {
+            & $refreshCurrent
             Show-Failure -Text '실행 옵션을 복사하지 않았습니다.' -Detail $_.Exception.Message
             return
         }
@@ -2327,6 +2409,7 @@ function Show-MainWindow {
         } catch {
             if (-not ((Test-SteamLockException $_.Exception) -and (Test-SteamRunning))) {
                 & $writeLog ('오류: {0}' -f $_.Exception.Message)
+                & $refreshCurrent
                 Show-Failure -Text '설정을 읽지 못했습니다.' -Detail $_.Exception.Message
                 return
             }
@@ -2334,11 +2417,11 @@ function Show-MainWindow {
         if (& $checkRecovery (Get-ApplyRecoveryAction $existing $exePath) $existing) { return }
         try {
             if ($null -ne $existing -and [string]::Equals((Merge-LaunchOptions $existing $part), $existing, 'Ordinal')) {
-                & $refreshCurrent
                 Show-Note '이미 같은 실행 옵션이 설정되어 있습니다.' -Title '변경 없음'
                 return
             }
         } catch {
+            & $refreshCurrent
             Show-Failure -Text '설정을 확인하지 못했습니다.' -Detail $_.Exception.Message
             return
         }
@@ -2366,7 +2449,6 @@ function Show-MainWindow {
             }
 
             if ([string]::Equals($existing, $newValue, 'Ordinal')) {
-                & $refreshCurrent
                 Show-Note '이미 같은 실행 옵션이 설정되어 있습니다.' -Title '변경 없음'
                 return
             }
@@ -2424,6 +2506,7 @@ function Show-MainWindow {
             }
             else {
                 & $writeLog ('오류: {0}' -f $_.Exception.Message)
+                & $refreshCurrent
                 Show-Failure -Text '설정을 읽지 못했습니다.' -Detail $_.Exception.Message
                 return
             }

@@ -26,6 +26,8 @@ if (-not (Test-Path -LiteralPath $iconPath -PathType Leaf)) {
 }
 
 $assemblyInfoPath = Join-Path ([IO.Path]::GetTempPath()) ('D2SteamFixHelper.AssemblyInfo.' + [guid]::NewGuid().ToString('N') + '.cs')
+# csc가 경로의 쉼표를 /resource 구분자로 해석하므로 리소스만 저장소 기준 상대 경로로 넘긴다.
+Push-Location -LiteralPath $root
 try {
     $assemblyInfoContent = @"
 using System.Reflection;
@@ -40,16 +42,17 @@ using System.Reflection;
     & $csc /nologo /utf8output /warn:4 /warnaserror+ /target:winexe /platform:anycpu /optimize+ `
         /reference:System.Drawing.dll /reference:System.Windows.Forms.dll "/reference:$automation" `
         "/win32icon:$iconPath" `
-        "/resource:$iconPath,appIcon" `
+        "/resource:packaging\app.ico,appIcon" `
         "/out:$out\D2SteamFixHelper.exe" `
-        "/resource:$root\src\D2SteamFixHelper.ps1,helper" `
-        "/resource:$root\src\SelfTest.ps1,selfTest" `
-        "/resource:$root\src\사용법 (필독).txt,guide" `
+        "/resource:src\D2SteamFixHelper.ps1,helper" `
+        "/resource:src\SelfTest.ps1,selfTest" `
+        "/resource:src\사용법 (필독).txt,guide" `
         "$PSScriptRoot\Launcher.cs" "$assemblyInfoPath"
     if ($LASTEXITCODE) {
         throw "EXE 컴파일에 실패했습니다. 출력 파일이 사용 중이면 도우미와 사용법 창을 닫고 다시 빌드하세요. $out"
     }
 }
 finally {
+    Pop-Location
     Remove-Item -LiteralPath $assemblyInfoPath -Force -ErrorAction SilentlyContinue
 }

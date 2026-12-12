@@ -303,16 +303,24 @@ try {
         '[IO.File]::WriteAllText($marker, $PSScriptRoot, [Text.UTF8Encoding]::new($false))'
     ) -join "`n"
 
-    foreach ($subDir in @('normal', '한글 공백 %TEMP% !')) {
+    foreach ($subDir in @('normal', '한글 공백 %TEMP% !', '경로, [1]')) {
         $testDir = Join-Path $batRoot $subDir
         [void][IO.Directory]::CreateDirectory($testDir)
         Copy-Item -LiteralPath $srcBat -Destination (Join-Path $testDir 'D2SteamFix 설치도우미.bat')
         [IO.File]::WriteAllText((Join-Path $testDir 'D2SteamFixHelper.ps1'), $stubScript, [Text.UTF8Encoding]::new($true))
 
-        $proc = Start-Process -FilePath $env:ComSpec -WorkingDirectory $testDir -ArgumentList @('/d', '/c', 'call "D2SteamFix 설치도우미.bat"') -PassThru -Wait -NoNewWindow
-        if ($proc.ExitCode -ne 0) {
-            throw "BAT exited with code $($proc.ExitCode) in '$subDir'."
-        }
+        # Windows PowerShell 5.1의 Start-Process는 작업 경로의 대괄호를 와일드카드로 해석한다.
+        $start = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/d /c call "D2SteamFix 설치도우미.bat"')
+        $start.WorkingDirectory = $testDir
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $proc = [Diagnostics.Process]::Start($start)
+        try {
+            $proc.WaitForExit()
+            if ($proc.ExitCode -ne 0) {
+                throw "BAT exited with code $($proc.ExitCode) in '$subDir'."
+            }
+        } finally { $proc.Dispose() }
 
         $markerPath = Join-Path $testDir 'marker.txt'
         $deadline = [DateTime]::UtcNow.AddSeconds(20)
