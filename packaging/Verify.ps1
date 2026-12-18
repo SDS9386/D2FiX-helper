@@ -57,20 +57,33 @@ function Assert-EncodingAndEol {
 }
 
 function Assert-EmbeddedIcon {
-    param([string]$ExePath)
-    if (-not ('HelperIconResources' -as [type])) {
-        Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class HelperIconResources {
-    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
-    public static extern uint ExtractIconEx(string path, int index, IntPtr large, IntPtr small, uint count);
-}
-"@
+    param([string]$ExePath, [string]$IconPath)
+    # .NET Framework csc는 기본 아이콘 그룹을 ID 32512로 넣는다.
+    $group = Get-Win32Resource $ExePath 14 32512
+    $count = [HelperWin32Resources]::ExtractIconEx($ExePath, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0)
+    if ($count -ne 1) { throw "Expected one EXE icon group in '$ExePath' (ExtractIconEx = $count)." }
+    $ico = [IO.File]::ReadAllBytes($IconPath)
+    if ($group.Length -ne (6 + 14 * 4) -or [BitConverter]::ToString($group, 0, 6) -cne [BitConverter]::ToString($ico, 0, 6)) {
+        throw "Invalid RT_GROUP_ICON header in '$ExePath'."
     }
-    $count = [HelperIconResources]::ExtractIconEx($ExePath, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0)
-    if ($count -lt 1 -or $count -eq [uint32]::MaxValue) { throw "No embedded EXE icon in '$ExePath' (ExtractIconEx = $count)." }
-    Write-Host "OK: $ExePath ExtractIconEx = $count"
+    for ($i = 0; $i -lt 4; $i++) {
+        # ICO의 4바이트 오프셋 대신 그룹에는 2바이트 RT_ICON ID가 온다.
+        $source = 6 + 16 * $i
+        $entry = 6 + 14 * $i
+        if ([BitConverter]::ToString($group, $entry, 12) -cne [BitConverter]::ToString($ico, $source, 12)) {
+            throw "RT_GROUP_ICON entry $i differs from app.ico."
+        }
+        $id = [BitConverter]::ToUInt16($group, $entry + 12)
+        $icon = Get-Win32Resource $ExePath 3 $id
+        $length = [BitConverter]::ToUInt32($ico, $source + 8)
+        $offset = [BitConverter]::ToUInt32($ico, $source + 12)
+        $expected = [byte[]]::new($length)
+        [Array]::Copy($ico, $offset, $expected, 0, $length)
+        if (-not [Collections.StructuralComparisons]::StructuralEqualityComparer.Equals($icon, $expected)) {
+            throw "RT_ICON $id differs from app.ico entry $i."
+        }
+    }
+    Write-Host 'OK: RT_GROUP_ICON and RT_ICON bytes match app.ico (16,32,48,256)'
 }
 
 function Assert-AppManifestXml {
@@ -134,15 +147,17 @@ function Assert-AppManifestFile {
     Assert-AppManifestXml -XmlText $xmlText -SourceLabel $Path
 }
 
-function Assert-EmbeddedManifest {
-    param([string]$ExePath)
-    if (-not ('HelperManifestResources' -as [type])) {
+function Get-Win32Resource {
+    param([string]$ExePath, [int]$Type, [int]$Id)
+    if (-not ('HelperWin32Resources' -as [type])) {
         Add-Type -TypeDefinition @"
 using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
-public static class HelperManifestResources {
+public static class HelperWin32Resources {
     private const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint ExtractIconEx(string path, int index, IntPtr large, IntPtr small, uint count);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr LoadLibraryEx(string lpFileName, IntPtr hFile, uint dwFlags);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -156,27 +171,28 @@ public static class HelperManifestResources {
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
 
-    public static byte[] ReadEmbeddedManifest(string exePath) {
+    public static byte[] Read(string exePath, int type, int id) {
         IntPtr hModule = LoadLibraryEx(exePath, IntPtr.Zero, LOAD_LIBRARY_AS_DATAFILE);
         if (hModule == IntPtr.Zero) {
             throw new Win32Exception(Marshal.GetLastWin32Error(), "LoadLibraryEx failed for " + exePath);
         }
         try {
-            IntPtr hRes = FindResource(hModule, (IntPtr)1, (IntPtr)24);
+            string label = "Resource type " + type + ", ID " + id + " in " + exePath;
+            IntPtr hRes = FindResource(hModule, (IntPtr)id, (IntPtr)type);
             if (hRes == IntPtr.Zero) {
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "RT_MANIFEST (ID=1, Type=24) not found in " + exePath);
+                throw new Win32Exception(Marshal.GetLastWin32Error(), label + " not found");
             }
             uint size = SizeofResource(hModule, hRes);
             if (size == 0) {
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "RT_MANIFEST size is 0 in " + exePath);
+                throw new Win32Exception(Marshal.GetLastWin32Error(), label + " is empty");
             }
             IntPtr hData = LoadResource(hModule, hRes);
             if (hData == IntPtr.Zero) {
-                throw new Win32Exception(Marshal.GetLastWin32Error(), "LoadResource failed for RT_MANIFEST in " + exePath);
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "LoadResource failed for " + label);
             }
             IntPtr pData = LockResource(hData);
             if (pData == IntPtr.Zero) {
-                throw new InvalidOperationException("LockResource returned null for RT_MANIFEST in " + exePath);
+                throw new InvalidOperationException("LockResource returned null for " + label);
             }
             byte[] buffer = new byte[size];
             Marshal.Copy(pData, buffer, 0, (int)size);
@@ -189,7 +205,12 @@ public static class HelperManifestResources {
 }
 "@
     }
-    $bytes = [HelperManifestResources]::ReadEmbeddedManifest($ExePath)
+    return ,([HelperWin32Resources]::Read($ExePath, $Type, $Id))
+}
+
+function Assert-EmbeddedManifest {
+    param([string]$ExePath)
+    $bytes = Get-Win32Resource $ExePath 24 1
     $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
     $offset = if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { 3 } else { 0 }
     $xmlText = $utf8Strict.GetString($bytes, $offset, $bytes.Length - $offset)
@@ -319,9 +340,8 @@ $ownBuildDir = [string]::IsNullOrWhiteSpace($OutputDirectory)
 $buildDir = if ($ownBuildDir) {
     Join-Path ([IO.Path]::GetTempPath()) ('d2steamfix-verify-build-' + [guid]::NewGuid().ToString('N'))
 }
-else {
-    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
-}
+elseif ([IO.Path]::IsPathRooted($OutputDirectory)) { [IO.Path]::GetFullPath($OutputDirectory) }
+else { [IO.Path]::GetFullPath([IO.Path]::Combine($root, $OutputDirectory)) }
 $batRoot = Join-Path ([IO.Path]::GetTempPath()) ('d2steamfix-verify-bat-' + [guid]::NewGuid().ToString('N'))
 
 Assert-BuildDirectory -Path $buildDir -AllowEmpty
@@ -374,9 +394,19 @@ try {
         throw "Unexpected FileVersion on built EXE: expected '$normalizedVersion', got '$($verInfo.FileVersion)'."
     }
     Write-Host "OK: D2SteamFixHelper.exe FileVersion = $($verInfo.FileVersion)"
+    $assemblyVersion = [Reflection.AssemblyName]::GetAssemblyName($exePath).Version
+    if ($assemblyVersion -ne [version]$normalizedVersion) {
+        throw "Unexpected AssemblyVersion on built EXE: expected '$normalizedVersion', got '$assemblyVersion'."
+    }
+    Write-Host "OK: D2SteamFixHelper.exe AssemblyVersion = $assemblyVersion"
 
     # 테스트한 소스와 EXE에 들어가는 파일이 바이트 단위로 같은지 확인한다.
     $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($exePath))
+    $framework = $assembly.GetCustomAttributes([Runtime.Versioning.TargetFrameworkAttribute], $false)
+    if ($framework.Count -ne 1 -or $framework[0].FrameworkName -cne '.NETFramework,Version=v4.6.2') {
+        throw 'Expected TargetFrameworkAttribute for .NET Framework 4.6.2.'
+    }
+    Write-Host "OK: TargetFramework = $($framework[0].FrameworkName)"
     if ($assembly.GetReferencedAssemblies().Name -notcontains 'System.Management.Automation') {
         throw 'Windows PowerShell in-process host reference missing.'
     }
@@ -397,7 +427,7 @@ try {
     Write-Host 'OK: In-process host and all four embedded resources verified'
 
     Add-Type -AssemblyName System.Drawing
-    Assert-EmbeddedIcon $exePath
+    Assert-EmbeddedIcon $exePath (Join-Path $root 'packaging\app.ico')
     Assert-EmbeddedManifest $exePath
     $associatedIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($exePath)
     if ($null -eq $associatedIcon) {
@@ -426,17 +456,28 @@ try {
     $stubScript = @(
         'param()'
         '$marker = Join-Path $PSScriptRoot ''marker.txt'''
-        '[IO.File]::WriteAllText($marker, $PSScriptRoot, [Text.UTF8Encoding]::new($false))'
+        '$details = $PSScriptRoot, [Threading.Thread]::CurrentThread.GetApartmentState(), [Environment]::Is64BitProcess'
+        '[IO.File]::WriteAllLines("$marker.tmp", [string[]]$details, [Text.UTF8Encoding]::new($false))'
+        '[IO.File]::Move("$marker.tmp", $marker)'
     ) -join "`n"
 
-    foreach ($subDir in @('normal', '한글 공백 %TEMP% !', '경로, [1]')) {
+    $wowCmd = Join-Path $env:SystemRoot 'SysWOW64\cmd.exe'
+    $launchers = @($env:ComSpec)
+    if ([IO.File]::Exists($wowCmd)) { $launchers += $wowCmd }
+    $batTests = foreach ($cmd in $launchers) {
+        foreach ($subDir in 'normal', '한글 공백 %TEMP% !', '경로, [1]') {
+            [pscustomobject]@{ Cmd = $cmd; Folder = $subDir }
+        }
+    }
+    foreach ($test in $batTests) {
+        $subDir = Join-Path (Split-Path (Split-Path $test.Cmd) -Leaf) $test.Folder
         $testDir = Join-Path $batRoot $subDir
         [void][IO.Directory]::CreateDirectory($testDir)
         Copy-Item -LiteralPath $srcBat -Destination (Join-Path $testDir 'D2SteamFix 설치도우미.bat')
         [IO.File]::WriteAllText((Join-Path $testDir 'D2SteamFixHelper.ps1'), $stubScript, [Text.UTF8Encoding]::new($true))
 
         # Windows PowerShell 5.1의 Start-Process는 작업 경로의 대괄호를 와일드카드로 해석한다.
-        $start = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, '/d /c call "D2SteamFix 설치도우미.bat"')
+        $start = [Diagnostics.ProcessStartInfo]::new($test.Cmd, '/d /c call "D2SteamFix 설치도우미.bat"')
         $start.WorkingDirectory = $testDir
         $start.UseShellExecute = $false
         $start.CreateNoWindow = $true
@@ -457,11 +498,11 @@ try {
             throw "Marker file was not created by BAT launch in '$subDir'."
         }
 
-        $recorded = ([IO.File]::ReadAllText($markerPath, [Text.Encoding]::UTF8)).Trim()
-        if ($recorded -ne $testDir) {
-            throw "Marker path mismatch in '$subDir': expected '$testDir', got '$recorded'."
+        $recorded = [IO.File]::ReadAllLines($markerPath, [Text.Encoding]::UTF8)
+        if ($recorded.Count -ne 3 -or $recorded[0] -ne $testDir -or $recorded[1] -cne 'STA' -or $recorded[2] -cne 'True') {
+            throw "BAT expected '$testDir', STA, 64-bit=True. Got '$($recorded -join ', ')'."
         }
-        Write-Host "OK: BAT launched stub script successfully in '$subDir'"
+        Write-Host "OK: BAT launched 64-bit STA PowerShell in '$subDir'"
     }
 }
 finally {

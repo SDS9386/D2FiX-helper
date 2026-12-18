@@ -13,7 +13,9 @@ $normalizedVersion = if ($PSBoundParameters.ContainsKey('Version')) {
 }
 
 $root = Split-Path $PSScriptRoot
-$outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+# PowerShell 5.1의 경로 해석기가 현재 폴더의 대괄호를 패턴으로 처리하지 않도록 한다.
+$outputPath = if ([IO.Path]::IsPathRooted($OutputDirectory)) { $OutputDirectory }
+              else { [IO.Path]::Combine($root, $OutputDirectory) }
 $out = [IO.Directory]::CreateDirectory($outputPath).FullName
 $csc = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
 $automation = [System.Management.Automation.PowerShell].Assembly.Location
@@ -38,6 +40,7 @@ using System.Reflection;
 
 [assembly: AssemblyTitle("D2SteamFix 한국어 설치 도우미")]
 [assembly: AssemblyProduct("D2SteamFix 한국어 설치 도우미")]
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.6.2")]
 [assembly: AssemblyVersion("$normalizedVersion")]
 [assembly: AssemblyFileVersion("$normalizedVersion")]
 "@

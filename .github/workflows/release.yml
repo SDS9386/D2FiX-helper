@@ -56,7 +56,7 @@ jobs:
             $tag = [string]$env:REF_NAME
           }
 
-          if ($tag -ne $tag.Trim() -or $tag -notmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$') {
+          if ($tag -ne $tag.Trim() -or $tag -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?$') {
             throw "Invalid release tag '$tag'. Expected v<major>.<minor>.<patch>[.<revision>] without leading zeros or whitespace (e.g. v1.0.4)."
           }
 
@@ -153,7 +153,7 @@ jobs:
                 }
                 $pageItems = @($listBody | ConvertFrom-Json)
                 foreach ($item in $pageItems) {
-                  if ($item.tag_name -eq $env:RELEASE_TAG) {
+                  if ($item.tag_name -ceq $env:RELEASE_TAG) {
                     if ($item.draft -eq $true) {
                       throw "Existing GitHub Release '$($env:RELEASE_TAG)' is in draft state (id=$($item.id))."
                     }
@@ -175,6 +175,9 @@ jobs:
 
           if ($statusCode -eq 200) {
             $release = $body | ConvertFrom-Json
+            if (-not ($release.tag_name -ceq $env:RELEASE_TAG)) {
+              throw "Unexpected release tag '$($release.tag_name)' for '$env:RELEASE_TAG'."
+            }
             if ($release.draft -eq $true) {
               throw "Existing GitHub Release '$($env:RELEASE_TAG)' is in draft state."
             }
@@ -218,7 +221,34 @@ jobs:
                 throw "Release body SHA-256 mismatch for '$assetName': body=$bodySha vs remote=$remoteSha"
               }
 
-              Write-Host "Remote asset verified: $assetName | state=$($asset.state) | size=$($asset.size) | sha256=$remoteSha"
+              # 재빌드마다 바이너리가 달라질 수 있어 기존 에셋 자체를 내려받아 실행 없이 검사한다.
+              $assetUrl = "$apiBase/repos/$env:GH_REPO/releases/assets/$([long]$asset.id)"
+              $headers = @{
+                Authorization = "Bearer $env:GH_TOKEN"
+                Accept = 'application/octet-stream'
+                'X-GitHub-Api-Version' = '2022-11-28'
+              }
+              $download = [IO.Path]::GetTempFileName()
+              try {
+                Invoke-WebRequest -Uri $assetUrl -Headers $headers -OutFile $download -TimeoutSec 60 -UseBasicParsing
+                $downloadSha = (Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash
+                if ($downloadSha -cne $remoteSha) {
+                  throw "Downloaded SHA-256 mismatch for '$assetName': downloaded=$downloadSha vs remote=$remoteSha"
+                }
+                $fileVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($download).FileVersion
+                if ($fileVersion -cne $env:RELEASE_VERSION) {
+                  throw "Unexpected FileVersion '$fileVersion' for '$assetName'. Expected '$env:RELEASE_VERSION'."
+                }
+                $assemblyVersion = [Reflection.AssemblyName]::GetAssemblyName($download).Version.ToString()
+                if ($assemblyVersion -cne $env:RELEASE_VERSION) {
+                  throw "Unexpected AssemblyVersion '$assemblyVersion' for '$assetName'. Expected '$env:RELEASE_VERSION'."
+                }
+              }
+              finally {
+                Remove-Item -LiteralPath $download -Force
+              }
+
+              Write-Host "Remote asset verified: $assetName | state=$($asset.state) | size=$($asset.size) | sha256=$remoteSha | version=$fileVersion"
               $summaryLines.Add("| ``$assetName`` | $($asset.size) | ``$remoteSha`` |")
             }
 

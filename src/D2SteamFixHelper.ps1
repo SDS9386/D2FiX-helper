@@ -16,7 +16,7 @@
 [CmdletBinding()]
 param(
     [switch]$SelfTest,
-    [version]$HelperVersion = '2.0.7',
+    [version]$HelperVersion = '2.0.8',
     [string]$EmbeddedGuide
 )
 
@@ -420,7 +420,8 @@ function Get-Destiny2InstallDir {
 function Get-Destiny2Path {
     param([string]$SteamPath)
 
-    $withGame    = @()
+    $withGame    = $null
+    $registeredGame = $null
     $folderOnly  = @()
 
     $registered = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -452,14 +453,18 @@ function Get-Destiny2Path {
         foreach ($full in $candidates) {
             try {
                 if (-not (Test-Path -LiteralPath $full -PathType Container -ErrorAction Stop)) { continue }
-                if (Test-GameFilesPresent $full) { $withGame += $full }
+                if (Test-GameFilesPresent $full) {
+                    if (-not $withGame) { $withGame = $full }
+                    if (-not $registeredGame -and $registered.Contains($lib)) { $registeredGame = $full }
+                }
                 else { $folderOnly += $full }
             } catch { continue }
         }
     }
 
     if ($withManifest) { return (Get-CanonicalPath $withManifest) }
-    if ($withGame.Count   -gt 0) { return (Get-CanonicalPath -Path $withGame[0]) }
+    if ($registeredGame) { return (Get-CanonicalPath $registeredGame) }
+    if ($withGame) { return (Get-CanonicalPath $withGame) }
     if ($folderOnly.Count -gt 0) { return (Get-CanonicalPath -Path $folderOnly[0]) }
     return $null
 }
@@ -553,7 +558,7 @@ function Get-SteamAccounts {
     $bestRank   = 0
     $bestTs     = [long]::MinValue
 
-    foreach ($dir in (Get-ChildItem -LiteralPath $userdata -Directory -ErrorAction SilentlyContinue)) {
+    foreach ($dir in (Get-ChildItem -LiteralPath $userdata -Directory -Force -ErrorAction SilentlyContinue)) {
         if ($dir.Name -eq '0' -or $dir.Name -notmatch '^[0-9]+$') { continue }
         $localConfig = Join-Path $dir.FullName 'config\localconfig.vdf'
         try {
@@ -841,6 +846,23 @@ function Move-LocalConfigBackup {
     [IO.File]::Move($SourcePath, $DestinationPath)
 }
 
+# 백업을 읽는 동안부터 교체 직전 원본을 지울 때까지 백업의 수정과 삭제를 막는다.
+function Remove-VerifiedRecovery {
+    param([string]$BackupPath, [string]$DisplacedPath, [byte[]]$OriginalBytes)
+    Assert-SafeStatePath $BackupPath
+    if (-not [IO.File]::Exists($BackupPath)) { throw '변경 전 백업을 찾을 수 없습니다.' }
+    $reader = [IO.BinaryReader]::new([IO.File]::Open($BackupPath, 'Open', 'Read', [IO.FileShare]::Read))
+    try {
+        $bytesEqual = [Collections.StructuralComparisons]::StructuralEqualityComparer
+        if ($reader.BaseStream.Length -ne $OriginalBytes.Length -or
+            -not $bytesEqual.Equals($OriginalBytes, $reader.ReadBytes($OriginalBytes.Length))) {
+            throw '변경 전 백업이 원본과 일치하지 않습니다.'
+        }
+        # 백업이 확인된 뒤 .recovery 자체가 잠긴 경우에는 저장 성공을 유지한다.
+        try { [IO.File]::Delete($DisplacedPath) } catch { }
+    } finally { $reader.Dispose() }
+}
+
 function Save-LocalConfig {
     param([string]$Path, [string]$Text, [ValidatePattern('^[0-9]+$')][string]$AccountId,
           [Parameter(Mandatory)][string]$ExpectedText, [byte[]]$ExpectedBytes)
@@ -913,27 +935,21 @@ function Save-LocalConfig {
         Assert-SafeStatePath $recovery
         Assert-SafeStatePath $backup
         [IO.File]::Move($recovery, $backup)
+        $recovery = $null
         $removed = Remove-OldBackup -Dir $script:StateDir -Keep $script:BackupKeep -ProtectedPath $backup
-        Assert-SafeStatePath $backup
-        if (-not [IO.File]::Exists($backup)) { throw '변경 전 백업을 찾을 수 없습니다.' }
+        Remove-VerifiedRecovery $backup $displaced $original.Bytes
     } catch {
-        # 경로가 바뀌었거나 복구본이 없어졌다면 Steam 폴더의 교체 직전 원본을 남긴다.
-        $recoverySafe = $false
-        try {
-            Assert-SafeStatePath $recovery
-            $recoverySafe = [IO.File]::Exists($recovery)
-        } catch { }
-        if ($recoverySafe) {
-            try { [IO.File]::Delete($displaced) } catch { }
-        } else {
-            $recovery = $displaced
+        # 일반 백업 확정 전 충돌이면 .conflict.bak도 같은 기준으로 확인한다.
+        if ($recovery) {
+            try { Remove-VerifiedRecovery $recovery $displaced $original.Bytes }
+            catch { $recovery = $null }
         }
+        if (-not $recovery) { $recovery = $displaced }
         $errorMessage = "저장 직후 설정을 확인하지 못했습니다. $($_.Exception.Message)`n현재 파일을 다시 덮어쓰지 않았습니다. 변경 전 백업과 비교해 주세요.`n$recovery"
         $conflict = [IO.IOException]::new($errorMessage, $_.Exception)
         $conflict.Data['RecoveryPath'] = $recovery
         throw $conflict
     }
-    try { [IO.File]::Delete($displaced) } catch { }
     return [pscustomobject]@{ Changed = $true; Path = $backup; Removed = $removed }
 }
 
