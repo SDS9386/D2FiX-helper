@@ -73,6 +73,129 @@ public static class HelperIconResources {
     Write-Host "OK: $ExePath ExtractIconEx = $count"
 }
 
+function Assert-AppManifestXml {
+    param(
+        [Parameter(Mandatory)][string]$XmlText,
+        [Parameter(Mandatory)][string]$SourceLabel
+    )
+    $doc = New-Object System.Xml.XmlDocument
+    $doc.XmlResolver = $null
+    $settings = New-Object System.Xml.XmlReaderSettings
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $settings.XmlResolver = $null
+    $sr = New-Object System.IO.StringReader($XmlText)
+    $reader = [System.Xml.XmlReader]::Create($sr, $settings)
+    try {
+        $doc.Load($reader)
+    }
+    finally {
+        $reader.Dispose()
+        $sr.Dispose()
+    }
+
+    $ns = New-Object System.Xml.XmlNamespaceManager($doc.NameTable)
+    $ns.AddNamespace('asmv1', 'urn:schemas-microsoft-com:asm.v1')
+    $ns.AddNamespace('asmv2', 'urn:schemas-microsoft-com:asm.v2')
+    $ns.AddNamespace('asmv3', 'urn:schemas-microsoft-com:asm.v3')
+    $ns.AddNamespace('compat', 'urn:schemas-microsoft-com:compatibility.v1')
+    $ns.AddNamespace('ws05', 'http://schemas.microsoft.com/SMI/2005/WindowsSettings')
+    $ns.AddNamespace('ws16', 'http://schemas.microsoft.com/SMI/2016/WindowsSettings')
+
+    $execLevel = $doc.SelectSingleNode('/asmv1:assembly/asmv2:trustInfo/asmv2:security/asmv3:requestedPrivileges/asmv3:requestedExecutionLevel', $ns)
+    if ($null -eq $execLevel -or $execLevel.GetAttribute('level') -cne 'asInvoker' -or $execLevel.GetAttribute('uiAccess') -cne 'false') {
+        throw "Manifest '$SourceLabel' is missing requestedExecutionLevel level='asInvoker' uiAccess='false'."
+    }
+    $supportedOs = $doc.SelectSingleNode("/asmv1:assembly/compat:compatibility/compat:application/compat:supportedOS[@Id='{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}']", $ns)
+    if ($null -eq $supportedOs) {
+        throw "Manifest '$SourceLabel' is missing Windows 10/11 supportedOS {8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}."
+    }
+    $dpiAwareNodes = $doc.SelectNodes('/asmv1:assembly/asmv3:application/asmv3:windowsSettings/ws05:dpiAware', $ns)
+    if ($dpiAwareNodes.Count -ne 1 -or $dpiAwareNodes[0].InnerText.Trim() -cne 'true') {
+        throw "Manifest '$SourceLabel' must declare a single dpiAware=true."
+    }
+    $dpiAwarenessNodes = $doc.SelectNodes('//*[local-name()="dpiAwareness"]', $ns)
+    if ($dpiAwarenessNodes.Count -gt 0) {
+        throw "Manifest '$SourceLabel' must not override dpiAware=true with dpiAwareness ('$($dpiAwarenessNodes[0].InnerText.Trim())')."
+    }
+    $longPathAware = $doc.SelectSingleNode('/asmv1:assembly/asmv3:application/asmv3:windowsSettings/ws16:longPathAware', $ns)
+    if ($null -eq $longPathAware -or $longPathAware.InnerText.Trim() -cne 'true') {
+        throw "Manifest '$SourceLabel' is missing longPathAware=true."
+    }
+    Write-Host "OK: $SourceLabel (asInvoker, Win10/11 supportedOS, dpiAware=true, longPathAware=true)"
+}
+
+function Assert-AppManifestFile {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "Manifest file not found: $Path"
+    }
+    $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+    $xmlText = $utf8Strict.GetString([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Path).Path))
+    Assert-AppManifestXml -XmlText $xmlText -SourceLabel $Path
+}
+
+function Assert-EmbeddedManifest {
+    param([string]$ExePath)
+    if (-not ('HelperManifestResources' -as [type])) {
+        Add-Type -TypeDefinition @"
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class HelperManifestResources {
+    private const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibraryEx(string lpFileName, IntPtr hFile, uint dwFlags);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool FreeLibrary(IntPtr hModule);
+    [DllImport("kernel32.dll", EntryPoint = "FindResourceW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindResource(IntPtr hModule, IntPtr lpName, IntPtr lpType);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LockResource(IntPtr hResData);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+
+    public static byte[] ReadEmbeddedManifest(string exePath) {
+        IntPtr hModule = LoadLibraryEx(exePath, IntPtr.Zero, LOAD_LIBRARY_AS_DATAFILE);
+        if (hModule == IntPtr.Zero) {
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "LoadLibraryEx failed for " + exePath);
+        }
+        try {
+            IntPtr hRes = FindResource(hModule, (IntPtr)1, (IntPtr)24);
+            if (hRes == IntPtr.Zero) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "RT_MANIFEST (ID=1, Type=24) not found in " + exePath);
+            }
+            uint size = SizeofResource(hModule, hRes);
+            if (size == 0) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "RT_MANIFEST size is 0 in " + exePath);
+            }
+            IntPtr hData = LoadResource(hModule, hRes);
+            if (hData == IntPtr.Zero) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "LoadResource failed for RT_MANIFEST in " + exePath);
+            }
+            IntPtr pData = LockResource(hData);
+            if (pData == IntPtr.Zero) {
+                throw new InvalidOperationException("LockResource returned null for RT_MANIFEST in " + exePath);
+            }
+            byte[] buffer = new byte[size];
+            Marshal.Copy(pData, buffer, 0, (int)size);
+            return buffer;
+        }
+        finally {
+            FreeLibrary(hModule);
+        }
+    }
+}
+"@
+    }
+    $bytes = [HelperManifestResources]::ReadEmbeddedManifest($ExePath)
+    $utf8Strict = New-Object System.Text.UTF8Encoding($false, $true)
+    $offset = if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { 3 } else { 0 }
+    $xmlText = $utf8Strict.GetString($bytes, $offset, $bytes.Length - $offset)
+    Assert-AppManifestXml -XmlText $xmlText -SourceLabel "$ExePath (RT_MANIFEST)"
+}
+
 function Assert-AppIcon {
     param([string]$Path)
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -221,6 +344,8 @@ try {
     Assert-EncodingAndEol -Path (Join-Path $root 'packaging\Build.ps1') -EncodingMode Utf8Bom -EolMode LF
     Assert-EncodingAndEol -Path (Join-Path $root 'packaging\Verify.ps1') -EncodingMode Utf8Bom -EolMode LF
     Assert-EncodingAndEol -Path (Join-Path $root 'packaging\Version.ps1') -EncodingMode Utf8Bom -EolMode LF
+    Assert-EncodingAndEol -Path (Join-Path $root 'packaging\app.manifest') -EncodingMode Utf8NoBom -EolMode LF
+    Assert-AppManifestFile -Path (Join-Path $root 'packaging\app.manifest')
     Assert-EncodingAndEol -Path (Join-Path $root 'src\사용법 (필독).txt') -EncodingMode Utf8Bom -EolMode CRLF
     Assert-EncodingAndEol -Path (Join-Path $root 'src\개발.md') -EncodingMode Utf8NoBom -EolMode LF
     Assert-EncodingAndEol -Path (Join-Path $root 'README.md') -EncodingMode Utf8NoBom -EolMode LF
@@ -273,6 +398,7 @@ try {
 
     Add-Type -AssemblyName System.Drawing
     Assert-EmbeddedIcon $exePath
+    Assert-EmbeddedManifest $exePath
     $associatedIcon = [System.Drawing.Icon]::ExtractAssociatedIcon($exePath)
     if ($null -eq $associatedIcon) {
         throw "ExtractAssociatedIcon returned null for '$exePath'."

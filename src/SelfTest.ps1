@@ -20,7 +20,8 @@ function Invoke-SelfTest {
 
     function Assert-Equal {
         param($Expected, $Actual, [string]$Name)
-        $equal = if (Test-EmptyString $Expected) { Test-EmptyString $Actual } else { [string]$Expected -eq [string]$Actual }
+        $equal = if (Test-EmptyString $Expected) { Test-EmptyString $Actual }
+                 else { [string]::Equals([string]$Expected, [string]$Actual, [StringComparison]::Ordinal) }
         if ($equal) {
             Write-Host ("  [OK]   {0}" -f $Name) -ForegroundColor Green
             $script:tPass++
@@ -47,6 +48,40 @@ function Invoke-SelfTest {
         $rejected = $false
         try { & $Action | Out-Null } catch { $rejected = $true }
         Assert-Equal $true $rejected $Name
+    }
+
+    # Windows가 상위 폴더 열거로 속성을 조회하는 경우도 있어 폴더와 자식 모두 읽기를 거부한다.
+    function Invoke-WithReadDenied {
+        param([string]$Dir, [string]$Child, [scriptblock]$Action)
+        $acl = [IO.Directory]::GetAccessControl($Dir)
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        $rule = [Security.AccessControl.FileSystemAccessRule]::new($sid, 'ReadAttributes,ReadData', 'ContainerInherit,ObjectInherit', 'None', 'Deny')
+        $acl.AddAccessRule($rule)
+        try {
+            [IO.Directory]::SetAccessControl($Dir, $acl)
+            $denied = $false
+            try { [void][IO.File]::GetAttributes($Child) } catch [UnauthorizedAccessException] { $denied = $true }
+            Assert-Equal $true $denied "임시 대상의 속성 읽기 거부 확인: $Child"
+            & $Action
+        } finally {
+            $acl.RemoveAccessRuleSpecific($rule)
+            [IO.Directory]::SetAccessControl($Dir, $acl)
+        }
+        Assert-Equal $true ($null -ne [IO.File]::GetAttributes($Child)) "임시 대상의 권한 복원 확인: $Child"
+    }
+
+    if (-not ('Native.SelfTestWindows' -as [type])) {
+        Add-Type -Namespace Native -Name SelfTestWindows -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+[DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GetShortPathName(string path, System.Text.StringBuilder buffer, int size);
+'@
+    }
+    function Get-TestShortPath {
+        param([string]$Path)
+        $buffer = [Text.StringBuilder]::new(1024)
+        $length = [Native.SelfTestWindows]::GetShortPathName($Path, $buffer, $buffer.Capacity)
+        if (-not $length -or $length -ge $buffer.Capacity) { throw "임시 경로의 짧은 이름 조회 실패: $Path" }
+        return $buffer.ToString()
     }
 
     $script:tPass = 0
@@ -90,6 +125,9 @@ function Invoke-SelfTest {
         $testWindow.Icon = New-AppWindowIcon
         Assert-Equal $true ($testWindow.Icon.Width -gt 0) 'WPF 창 로고 생성'
         if ($script:Packaged) {
+            Assert-Equal $true ([Environment]::OSVersion.Version.Major -ge 10) 'EXE 매니페스트의 Windows 10 이상 호환성 선언'
+            $appData = [Environment]::GetFolderPath('LocalApplicationData')
+            Assert-Equal (Join-Path ([IO.DirectoryInfo]::new($appData).FullName) 'D2SteamFixHelper') $script:StateDir 'EXE와 도우미의 상태 폴더 일치'
             $entryAssembly = [Reflection.Assembly]::GetEntryAssembly()
             Assert-Equal 'D2SteamFixHelper' $entryAssembly.GetName().Name '도우미 EXE가 메인 창을 직접 호스팅'
             Assert-Equal $entryAssembly.GetName().Version $HelperVersion '도우미 EXE와 실행 중인 버전 일치'
@@ -100,6 +138,9 @@ function Invoke-SelfTest {
             Assert-Equal $true ($testWindow.Icon -is [Windows.Media.Imaging.BitmapFrame]) '실행 파일의 ICO로 창 로고 설정'
             Assert-Equal '16,32,48,256' (($testWindow.Icon.Decoder.Frames.PixelWidth | Sort-Object) -join ',') 'WPF에 내장 로고 해상도 4종 전달'
             Assert-Equal $true ([object]::ReferenceEquals($testWindow.Icon, (New-AppWindowIcon))) '안내 창과 메인 창이 같은 로고 사용'
+        } else {
+            $appData = [IO.DirectoryInfo]::new($env:LOCALAPPDATA).FullName
+            Assert-Equal (Join-Path $appData 'D2SteamFixHelper') $script:StateDir '소스 실행 시 LOCALAPPDATA를 정규화한 상태 폴더 사용'
         }
         $testWindow.Content.Measure([Windows.Size]::new(740, 700))
         $testWindow.Content.Arrange([Windows.Rect]::new(0, 0, 740, 700))
@@ -358,8 +399,15 @@ function Invoke-SelfTest {
     Write-Host "`n== 기존 옵션 병합 / 제거 ==" -ForegroundColor Cyan
     Assert-Equal '"C:\D2\steamfix.exe" %command% -windowed' `
         (Merge-LaunchOptions -Existing '-windowed' -SteamFixPart '"C:\D2\steamfix.exe" %command%') '기존 옵션 뒤에 유지'
-    Assert-Equal '"C:\New\steamfix.exe" %command%' `
-        (Merge-LaunchOptions -Existing '"C:\Old\steamfix.exe" %command%' -SteamFixPart '"C:\New\steamfix.exe" %command%') '이전 경로 교체'
+    # 경로 변경 시 양쪽 폴더의 복구 파일을 조회하므로 임시 폴더 아래 고유 경로만 사용한다.
+    $mergeRoot = Join-Path (Get-TestShortPath $testTempRoot) ('d2sfh-merge-' + [guid]::NewGuid().ToString('N'))
+    $oldPart = New-LaunchString (Join-Path $mergeRoot 'Old')
+    $newPart = New-LaunchString (Join-Path $mergeRoot 'New')
+    Assert-Equal $newPart (Merge-LaunchOptions $oldPart $newPart) '이전 경로 교체'
+    $profileArgs = '-Profile "MyProfile"'
+    Assert-Equal "$newPart $profileArgs" (Join-LaunchArguments $newPart $profileArgs) '미리보기 인수 대소문자 보존'
+    Assert-Equal "$newPart $profileArgs" (Merge-LaunchOptions "$oldPart $profileArgs" $newPart) '경로 변경 시 인수 대소문자 보존'
+    Assert-Equal $profileArgs (Remove-SteamFixFromOptions "$newPart $profileArgs") '되돌릴 때 인수 대소문자 보존'
     Assert-Equal '-windowed' `
         (Remove-SteamFixFromOptions -Existing '"C:\D2\steamfix.exe" %command% -windowed') '제거 후 사용자 옵션 유지'
     Assert-Equal '' `
@@ -440,6 +488,28 @@ function Invoke-SelfTest {
         Assert-Equal $false (Stop-SteamClient 'C:\fixture' -ShouldCancel { $true }) '창 닫기 요청 시 Steam 종료 즉시 중단'
     }
     Assert-Equal $false (Stop-SteamClient '   ') '종료 요청에 Steam 경로가 없으면 바로 실패'
+    & {
+        # 마지막 100ms 대기 중 프로세스가 끝남과 동시에 숨긴 테스트 창에 WM_SYSCOMMAND/SC_CLOSE를 게시한다.
+        $closeTest = @{ Running = $true; Closed = $false }
+        $window = [Windows.Window]::new()
+        $window.IsEnabled = $false
+        $window.Add_Closed({ $closeTest.Closed = $true })
+        $handle = [Windows.Interop.WindowInteropHelper]::new($window).EnsureHandle()
+        function Test-SteamRunning { return $closeTest.Running }
+        function Start-Process {}
+        function Start-Sleep {
+            param($Milliseconds)
+            $closeTest.Running = $false
+            if (-not [Native.SelfTestWindows]::PostMessage($handle, 0x0112, [IntPtr]0xF060, [IntPtr]::Zero)) {
+                throw '테스트 창 닫기 요청 실패'
+            }
+        }
+        try {
+            $stopped = Stop-SteamClient $newLib -ShouldCancel { $closeTest.Closed }
+            Assert-Equal $true $closeTest.Closed 'Steam 종료 직전 SC_CLOSE를 반환 전에 처리'
+            Assert-Equal $false $stopped '마지막 100ms 동안 창을 닫으면 저장 진행 금지'
+        } finally { if (-not $closeTest.Closed) { $window.Close() } }
+    }
     [IO.File]::WriteAllText((Join-Path $oldLib 'steam.exe'), 'fixture')
     Assert-Equal $oldLib (Select-SteamPath @($oldLib, $newLib)) '유효한 Steam 후보 간 우선순위 보존'
     $acfLock = [IO.File]::Open($acfLockPath, 'Open', 'Read', 'None')
@@ -453,6 +523,31 @@ function Invoke-SelfTest {
     [IO.File]::WriteAllText((Join-Path $oldLib 'steamapps\common\Destiny 2\destiny2.exe'), 'old')
     [IO.File]::WriteAllText($newManifest, $acfText)
     Assert-Equal (Join-Path $newLib 'steamapps\common\Destiny 2') (Get-Destiny2Path $oldLib) '이전 게임 사본보다 매니페스트와 실행 파일이 모두 있는 설치 우선'
+    $newGame = Join-Path $newLib 'steamapps\common\Destiny 2'
+    $oldGame = Join-Path $oldLib 'steamapps\common\Destiny 2'
+    $registered = '"libraryfolders" { 0 { path "' + $escOld + '" apps { 999 "1" } } 1 { apps { 1085660 "1" } path "' + $escNew + '" } }'
+    [IO.File]::WriteAllText($lfPath, $registered)
+    $validAcf = '"AppState" { "appid" "1085660" "installdir" "Destiny 2" }'
+    [IO.File]::WriteAllText($acfLockPath, $validAcf)
+    [IO.File]::WriteAllText($newManifest, $validAcf)
+    Assert-Equal $newGame (Get-Destiny2Path $oldLib) '양쪽에 게임과 ACF가 남으면 apps 등록 설치 우선'
+    [IO.File]::WriteAllText($newManifest, $validAcf.Replace('1085660','999'))
+    Assert-Equal $oldGame (Get-Destiny2Path $oldLib) 'apps 등록만 있고 appid가 다른 ACF는 우선권 없음'
+    [IO.File]::WriteAllText($newManifest, $validAcf)
+    [IO.File]::WriteAllText($lfPath, $lf)
+    [IO.File]::WriteAllText($acfLockPath, $validAcf.Replace('1085660','999'))
+    Assert-Equal $newGame (Get-Destiny2Path $oldLib) '이전 라이브러리의 appid 불일치 ACF 무시'
+    [IO.File]::WriteAllText($acfLockPath, $validAcf.Replace('}', ' "InstallDir" "Destiny 2" }'))
+    Assert-Equal $newGame (Get-Destiny2Path $oldLib) '대소문자만 다른 중복 installdir ACF 무시'
+    [IO.File]::WriteAllText($acfLockPath, $validAcf)
+    Invoke-WithReadDenied (Join-Path $oldLib 'steamapps\common') $oldGame {
+        Assert-Equal $newGame (Get-Destiny2Path $oldLib) '접근이 거부된 이전 게임 폴더 다음 설치 탐지'
+    }
+    $steamRoot = [IO.Directory]::CreateDirectory((Join-Path $fakeRoot 'primary\steamapps')).Parent.FullName
+    [IO.File]::WriteAllText((Join-Path $steamRoot 'steamapps\libraryfolders.vdf'), $lf)
+    Invoke-WithReadDenied $oldLib $acfLockPath {
+        Assert-Equal $newGame (Get-Destiny2Path $steamRoot) '접근이 거부된 이전 라이브러리 다음 설치 탐지'
+    }
     [IO.File]::WriteAllText($lfPath, ('"LibraryFolders" { "TimeNextStatsReport" "1234" "1" ' + (ConvertTo-VdfString $newLib) + ' }'))
     Assert-Equal $newLib @(Get-SteamLibraries -SteamPath $oldLib)[1] '숫자 키에 경로를 저장한 라이브러리도 탐지'
 
@@ -646,14 +741,13 @@ function Invoke-SelfTest {
     Remove-Item -LiteralPath $tEmpty, $tNoKey, $tBroken, $tNew, $tCrlf -Force
 
     Write-Host "`n== 병합 / 제거 추가 경우 ==" -ForegroundColor Cyan
-    Assert-Equal '"C:\New\steamfix.exe" %command% -windowed' `
-        (Merge-LaunchOptions -Existing '"C:\Old\steamfix.exe" %command% -windowed' `
-                             -SteamFixPart '"C:\New\steamfix.exe" %command%') '경로는 교체하고 사용자 옵션은 유지'
-    Assert-Equal '"C:\New\steamfix.exe" %command%' `
-        (Merge-LaunchOptions -Existing 'C:\Old\steamfix.exe %command%' `
-                             -SteamFixPart '"C:\New\steamfix.exe" %command%') '따옴표 없이 저장된 옛 설정도 교체'
-    Assert-Equal '"C:\New\steamfix.exe" %command%' `
-        (Merge-LaunchOptions -Existing '' -SteamFixPart '"C:\New\steamfix.exe" %command%') '기존이 비어 있으면 그대로'
+    Assert-Equal "$newPart -windowed" (Merge-LaunchOptions "$oldPart -windowed" $newPart) '경로는 교체하고 사용자 옵션은 유지'
+    if ($mergeRoot -notmatch '\s') {
+        Assert-Equal $newPart (Merge-LaunchOptions ($oldPart.Replace('"','')) $newPart) '따옴표 없이 저장된 옛 설정도 교체'
+    } else {
+        Assert-Rejected { Merge-LaunchOptions ($oldPart.Replace('"','')) $newPart } '따옴표가 빠진 공백 경로는 덮어쓰지 않음'
+    }
+    Assert-Equal $newPart (Merge-LaunchOptions '' $newPart) '기존이 비어 있으면 그대로'
     Assert-Rejected { New-LaunchString 'D:\Game %COMMAND%\Destiny 2' } '게임 경로에 Steam 호출 토큰이 있으면 생성 거부'
     Assert-Equal '"D:\50%\steamfix.exe" %command%' (New-LaunchString 'D:\50%') '일반 퍼센트 기호가 있는 경로는 허용'
     Assert-Equal '-DX12' (Remove-SteamFixFromOptions -Existing 'C:\D2\steamfix.exe %command% -DX12') '따옴표 없는 설정도 제거'
@@ -709,6 +803,13 @@ function Invoke-SelfTest {
         Assert-Equal 3 $unnamed.Count '계정 메타데이터 잠금 시 계정 목록 유지'
         Assert-Equal ('계정 ' + $unnamed[0].AccountId) $unnamed[0].Label '계정 이름 대신 숫자 ID 표시'
     } finally { $metaLock.Dispose() }
+    Invoke-WithReadDenied (Join-Path $accRoot 'config') (Join-Path $accRoot 'config\loginusers.vdf') {
+        $namesUnavailable = $false
+        $unnamed = @(Get-SteamAccounts $accRoot -LoginReadFailed ([ref]$namesUnavailable))
+        Assert-Equal $true $namesUnavailable 'Steam config 폴더 접근 거부 보고'
+        Assert-Equal 3 $unnamed.Count 'Steam config 폴더 접근 거부 시 계정 목록 유지'
+        Assert-Equal 0 @($unnamed | Where-Object { $_.Label -cne "계정 $($_.AccountId)" }).Count '접근이 거부되면 모든 계정을 숫자 ID로 표시'
+    }
 
     [IO.File]::WriteAllText((Join-Path $accRoot 'config\loginusers.vdf'), $loginUsers.TrimEnd().TrimEnd('}'))
     $namesUnavailable = $false
@@ -927,7 +1028,74 @@ function Invoke-SelfTest {
         Assert-Equal $true ($afterWrite.Message -like '*저장 직후*') '교체 직후 외부 변경을 성공으로 표시하지 않음'
         Assert-Equal '다른 편집기의 최종 변경' ([IO.File]::ReadAllText($srcVdf)) '교체 이후의 외부 변경 보존'
         $recoveryBackup = if ($afterWrite -is [Exception]) { $afterWrite.Data['RecoveryPath'] }
-        Assert-Equal $true ($recoveryBackup -and [IO.File]::ReadAllText($recoveryBackup) -eq '시계 변경 후') '저장 후 충돌 시 원본 백업 경로 제공'
+        Assert-Equal $true ($recoveryBackup -clike '*.conflict.bak') '저장 후 충돌 복구본은 일반 백업과 구별'
+        Assert-Equal '시계 변경 후' ([IO.File]::ReadAllText($recoveryBackup)) '저장 후 충돌 시 원본 백업 경로 제공'
+        for ($n = 1; $n -le $script:BackupKeep; $n++) {
+            $future = Join-Path $stateRoot ($backupPattern -f $n)
+            [IO.File]::WriteAllText($future, 'future')
+            [IO.File]::SetLastWriteTimeUtc($future, [datetime]::UtcNow.AddDays($n))
+        }
+        try {
+            $script:StateDir = Get-TestShortPath $stateRoot
+            $pathFormat = '8.3'
+            if ([string]::Equals($script:StateDir, $stateRoot, 'OrdinalIgnoreCase')) {
+                # 8.3 이름 생성이 꺼진 볼륨에서도 같은 폴더의 다른 경로 표기를 재현한다.
+                $script:StateDir = [IO.Path]::Combine($stateRoot, '.')
+                $pathFormat = '점(.) 표기'
+            }
+            $afterConflict = Save-LocalConfig $srcVdf '다시 저장' '12345678' '다른 편집기의 최종 변경'
+            Assert-Equal $true ([IO.File]::Exists($afterConflict.Path)) "$pathFormat 상태 경로와 미래 백업 20개에서도 새 백업 유지"
+            Assert-Equal '다른 편집기의 최종 변경' ([IO.File]::ReadAllText($afterConflict.Path)) '짧은 경로로 저장한 백업의 원본 보존'
+            Assert-Equal $script:BackupKeep @(Get-ManagedBackups $stateRoot).Count '충돌 복구본과 별도로 일반 백업 20개 유지'
+            Assert-Equal '시계 변경 후' ([IO.File]::ReadAllText($recoveryBackup)) '충돌 후 다음 정상 저장의 정리에서도 충돌 복구본 유지'
+        } finally { $script:StateDir = $stateRoot }
+
+        & {
+            function Remove-OldBackup {
+                param($Dir, $Keep, $ProtectedPath)
+                [IO.File]::Delete($ProtectedPath)
+                return 1
+            }
+            $lost = try { Save-LocalConfig $srcVdf '사라진 백업' '12345678' '다시 저장' } catch { $_.Exception }
+            Assert-Equal $true ($lost -is [Exception] -and $lost.Message.Contains('백업을 찾을 수 없습니다')) '정리 중 백업이 사라지면 성공으로 반환하지 않음'
+            Assert-Equal '다시 저장' ([IO.File]::ReadAllText($lost.Data['RecoveryPath'])) '새 백업 소실 시 교체 전 원본 보존'
+        }
+
+        $targetDir = [IO.Directory]::CreateDirectory((Join-Path $stateRoot 'external')).FullName
+        $linkedBackup = Join-Path $targetDir ($backupPattern -f 1)
+        [IO.File]::WriteAllText($linkedBackup, '보호 대상')
+        $junction = Join-Path $stateRoot 'junction'
+        [void](New-Item -ItemType Junction -Path $junction -Target $targetDir -ErrorAction Stop)
+        try {
+            $script:StateDir = $junction
+            $script:SettingsPath = Join-Path $junction 'settings.json'
+            Assert-Rejected { Save-LocalConfig $srcVdf '쓰기 금지' '12345678' '사라진 백업' } '정션에 백업 쓰기 거부'
+            Assert-Equal '사라진 백업' ([IO.File]::ReadAllText($srcVdf)) '정션에 백업 거부 시 설정 원본 유지'
+            Assert-Rejected { Remove-OldBackup $junction 0 } '정션을 통한 백업 정리 거부'
+            Assert-Equal '보호 대상' ([IO.File]::ReadAllText($linkedBackup)) '정션 대상의 기존 백업 보존'
+            Assert-Rejected { Save-Settings @{ GameDir = $targetDir } } '정션에 설정 저장 거부'
+            $script:StateDir = Join-Path $junction 'nested'
+            $script:SettingsPath = Join-Path $script:StateDir 'settings.json'
+            Assert-Rejected { Save-Settings @{ GameDir = $targetDir } } '상위 폴더가 정션이면 설정 폴더 생성 전 거부'
+            Assert-Equal 1 ([IO.Directory]::GetFileSystemEntries($targetDir).Length) '정션 대상에 새 파일이나 폴더를 남기지 않음'
+        } finally {
+            $script:StateDir = $stateRoot
+            $script:SettingsPath = Join-Path $stateRoot 'settings.json'
+            [IO.Directory]::Delete($junction, $false)
+        }
+
+        $otherSettings = Join-Path $targetDir 'external.json'
+        [IO.File]::WriteAllText($otherSettings, 'Original')
+        [void](New-Item -ItemType HardLink -Path $script:SettingsPath -Target $otherSettings -ErrorAction Stop)
+        Save-Settings @{ GameDir = $targetDir }
+        Assert-Equal 'Original' ([IO.File]::ReadAllText($otherSettings)) 'settings.json 하드 링크의 외부 원본 보존'
+        Assert-Equal $targetDir (Get-Settings).GameDir '하드 링크를 독립된 설정 파일로 교체'
+        $lock = [IO.File]::Open($script:SettingsPath, 'Open', 'Read', 'Read')
+        try {
+            Assert-Rejected { Save-Settings @{ GameDir = $stateRoot } } '잠긴 설정 파일 교체 실패 보고'
+        } finally { $lock.Dispose() }
+        Assert-Equal $targetDir (Get-Settings).GameDir '교체에 실패한 설정 파일 원본 유지'
+        Assert-Equal 0 ([IO.Directory]::GetFiles($stateRoot, '*.tmp').Length) '설정 임시 파일은 실패 시에도 정리'
 
         Save-Settings ([pscustomobject]@{ GameDir = 'D:\내 게임\Destiny 2' })
         Assert-Equal 'D:\내 게임\Destiny 2' (Get-Settings).GameDir '설정 저장 후 다시 읽기'
@@ -1087,6 +1255,12 @@ function Invoke-SelfTest {
             }
         }
         Assert-Equal '있음 — Deny 규칙 없음' (Get-OverlayDllAclStatus $dll) 'Deny ACL 제거 확인'
+        $deniedDir = [IO.Directory]::CreateDirectory((Join-Path $checkRoot 'denied')).FullName
+        $deniedDll = Join-Path $deniedDir 'GameOverlayRenderer.dll'
+        [IO.File]::WriteAllText($deniedDll, 'fixture')
+        Invoke-WithReadDenied $deniedDir $deniedDll {
+            Assert-Equal '조회 불가(권한 제한 의심)' (Get-OverlayDllAclStatus $deniedDll) '속성 읽기 거부 DLL은 누락이 아닌 조회 불가'
+        }
         [IO.File]::SetAttributes($dll, [IO.FileAttributes]::Hidden)
         Assert-Equal '있음 — Deny 규칙 없음' (Get-OverlayDllAclStatus $dll) '숨김 DLL도 ACL 조회'
         $custom = '"C:\Tools\capture.exe" %command% -novid'
@@ -1113,13 +1287,13 @@ function Invoke-SelfTest {
                                 [Text.UnicodeEncoding]::new($false,$true,$true), [Text.UnicodeEncoding]::new($true,$true,$true))) {
             [IO.File]::WriteAllText($config, $sample, $encoding)
             $original = (Get-FileHash -LiteralPath $config).Hash
-            $change = Set-LaunchOptionsText $sample $oldPart
+            $change = Set-LaunchOptionsText $sample "$oldPart $profileArgs"
             $saved = Save-LocalConfig $config $change '42' $sample
             $expectedFile = Join-Path $checkRoot 'expected.vdf'
             [IO.File]::WriteAllText($expectedFile, $change, $encoding)
             Assert-Equal $original (Get-FileHash -LiteralPath $saved.Path).Hash '백업 전체 바이트 보존'
             Assert-Equal (Get-FileHash -LiteralPath $expectedFile).Hash (Get-FileHash -LiteralPath $config).Hash '원본 인코딩과 BOM 보존'
-            Assert-Equal $oldPart (Get-LaunchOptions -LocalConfigPath $config) '설정 인코딩 왕복'
+            Assert-Equal "$oldPart $profileArgs" (Get-LaunchOptions -LocalConfigPath $config) '설정 인코딩과 인수 대소문자 왕복'
         }
         foreach ($badBytes in @([byte[]](0xC3,0x28), [byte[]](0xFF,0xFE,0x00,0xD8), [byte[]](65,0,66,0))) {
             [IO.File]::WriteAllBytes($config, $badBytes)
@@ -1147,13 +1321,13 @@ function Invoke-SelfTest {
                 $gameFile = Join-Path $newDir 'destiny2.exe'
                 [IO.File]::WriteAllText($gameFile, 'fixture')
                 [IO.File]::WriteAllText((Join-Path $oldDir 'steamfix.exe'), 'MZ')
-                $priorValue = "$oldPart -novid"
+                $priorValue = "$oldPart $profileArgs"
                 [IO.File]::WriteAllText($config, (Set-LaunchOptionsText $sample $priorValue))
                 try {
                     & $detect
                     Assert-Equal $true ($lblExe.Text -like '*없습니다*') '파일 준비 전 2단계 누락 안내'
                     Assert-Equal 'ID 42  ·  테스트' $cmbAccount.SelectedItem.Tag '닫힌 계정 목록에 ID와 이름 표시'
-                    Assert-Equal "$newPart -novid" $txtLaunch.Text '경로 변경 미리보기에 기존 게임 인수 보존'
+                    Assert-Equal "$newPart $profileArgs" $txtLaunch.Text '경로 변경 미리보기에 기존 게임 인수 보존'
                     Assert-Equal 'Wrap' $txtLaunch.TextWrapping '긴 실행 옵션 미리보기 줄바꿈'
                     [IO.File]::WriteAllText((Join-Path $newDir 'steamfix.exe'), 'MZ')
                     & $refreshCurrent
@@ -1167,7 +1341,7 @@ function Invoke-SelfTest {
                     Assert-Equal 'Visible' $lblWarn.Visibility '게임 파일이 사라지면 1단계 경고 표시'
                     [IO.File]::WriteAllText($gameFile, 'fixture')
                     $btnApply.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-                    Assert-Equal "$newPart -novid" (Get-LaunchOptions $config) '새 경로 적용 후 기존 인수 보존'
+                    Assert-Equal "$newPart $profileArgs" (Get-LaunchOptions $config) '새 경로 적용 후 기존 인수 보존'
                     Assert-Equal 'Collapsed' $lblWarn.Visibility '게임 파일 복원 후 1단계 경고 해제'
                     Assert-Equal '적용됨 — D2SteamFix 실행 옵션 활성' $lblStatus.Text '적용 완료 상태 표시'
                     Assert-Equal $true $btnRemove.IsEnabled '적용한 설정은 되돌리기 허용'
@@ -1177,7 +1351,7 @@ function Invoke-SelfTest {
                     Assert-Equal $before @(Get-ChildItem -LiteralPath $script:StateDir -Filter '*.bak').Count '같은 경로 재적용 시 백업 추가 없음'
                     [IO.File]::Delete($gameFile)
                     $btnRemove.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
-                    Assert-Equal '-novid' (Get-LaunchOptions $config) '게임을 옮긴 후에도 되돌리기 허용'
+                    Assert-Equal $profileArgs (Get-LaunchOptions $config) '게임을 옮긴 후에도 되돌리기 허용'
                     Assert-Equal $false $btnRemove.IsEnabled '제거할 내용이 없으면 되돌리기 비활성화'
                     [IO.File]::WriteAllText($gameFile, 'fixture')
                     [IO.File]::WriteAllText($config, (Set-LaunchOptionsText $sample "$newPart %command%"))
@@ -1269,6 +1443,44 @@ function Invoke-SelfTest {
                         Assert-Equal '복구 파일을 확인하지 못했습니다' $lblStatus.Text '계정 전환 중 복구 경로 조회 실패 안내'
                         Assert-Equal '' $txtLaunch.Text '복구 경로 조회 실패 시 이전 계정 미리보기 제거'
                         Assert-Equal $false ($btnApply.IsEnabled -or $btnCopy.IsEnabled -or $btnRemove.IsEnabled) '복구 상태를 알 수 없으면 변경 차단'
+                    }
+                    & {
+                        $script:Accounts = @()
+                        $cmbAccount.Items.Clear()
+                        $newMarker = Join-Path $newDir 'steamfix.dat'
+                        function Show-Note { param($Text,$Title,$Icon) $clickTest.Note = $Text }
+                        function Show-Failure { param($Text,$Detail) $clickTest.Note = $Detail }
+                        function Confirm-Action {
+                            param($Text,$Title)
+                            if ($Title -ne '수동 복사') { return $false }
+                            switch ($changeDuringDialog) {
+                                '복구 파일 생성' { [IO.File]::WriteAllText($newMarker, 'fixture') }
+                                '게임 삭제' { [IO.File]::Delete($gameFile) }
+                                '실행 파일 손상' { [IO.File]::WriteAllText($currentExe, 'bad') }
+                            }
+                            return $true
+                        }
+                        foreach ($changeDuringDialog in '복구 파일 생성','게임 삭제','실행 파일 손상','변경 없음') {
+                            & $refreshCurrent
+                            $clickTest.Copied = '원래 값'
+                            $clickTest.Note = ''
+                            try {
+                                $btnCopy.RaiseEvent([Windows.RoutedEventArgs]::new([Windows.Controls.Button]::ClickEvent))
+                                if ($changeDuringDialog -eq '변경 없음') {
+                                    Assert-Equal "$newPart " $clickTest.Copied '계정 없이 승인하면 앞에 붙일 부분과 공백 복사'
+                                } else {
+                                    Assert-Equal '원래 값' $clickTest.Copied "계정 없는 수동 복사 확인 중 $changeDuringDialog 시 클립보드 보존"
+                                    if ($changeDuringDialog -eq '복구 파일 생성') {
+                                        Assert-Equal $true ($clickTest.Note.Contains($newMarker) -and $clickTest.Note.Contains('수동 복사')) '확인 중 생긴 복구 파일의 차단 안내'
+                                        Assert-Equal 'Visible' $Banner.Visibility '수동 복사 차단 후 복구 배너 표시'
+                                    }
+                                }
+                            } finally {
+                                [IO.File]::Delete($newMarker)
+                                [IO.File]::WriteAllText($gameFile, 'fixture')
+                                [IO.File]::WriteAllText($currentExe, 'MZ')
+                            }
+                        }
                     }
                 } finally { $Window.Close() }
             }

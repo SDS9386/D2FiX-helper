@@ -46,9 +46,12 @@ internal static class Launcher
             string inherited = Environment.GetEnvironmentVariable("PSModulePath");
             if (!String.IsNullOrEmpty(inherited))
                 Environment.SetEnvironmentVariable("PSModulePath", modules + Path.PathSeparator + inherited);
-            EnsureSafeDirectory(Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "D2SteamFixHelper"));
+            if (!selfTest)
+            {
+                EnsureSafeDirectory(Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "D2SteamFixHelper"));
+            }
             return RunHelper(selfTest);
         }
         catch (Exception error)

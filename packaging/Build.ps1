@@ -24,6 +24,10 @@ $iconPath = Join-Path $PSScriptRoot 'app.ico'
 if (-not (Test-Path -LiteralPath $iconPath -PathType Leaf)) {
     throw "아이콘 파일(app.ico)을 찾지 못했습니다: $iconPath"
 }
+$manifestPath = Join-Path $PSScriptRoot 'app.manifest'
+if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+    throw "매니페스트 파일(app.manifest)을 찾지 못했습니다: $manifestPath"
+}
 
 $assemblyInfoPath = Join-Path ([IO.Path]::GetTempPath()) ('D2SteamFixHelper.AssemblyInfo.' + [guid]::NewGuid().ToString('N') + '.cs')
 # csc가 경로의 쉼표를 /resource 구분자로 해석하므로 리소스만 저장소 기준 상대 경로로 넘긴다.
@@ -42,6 +46,7 @@ using System.Reflection;
     & $csc /nologo /utf8output /warn:4 /warnaserror+ /target:winexe /platform:anycpu /optimize+ `
         /reference:System.Drawing.dll /reference:System.Windows.Forms.dll "/reference:$automation" `
         "/win32icon:$iconPath" `
+        "/win32manifest:$manifestPath" `
         "/resource:packaging\app.ico,appIcon" `
         "/out:$out\D2SteamFixHelper.exe" `
         "/resource:src\D2SteamFixHelper.ps1,helper" `
